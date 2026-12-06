@@ -975,6 +975,15 @@ struct _is {
         uint64_t guard_misses;
         uint64_t exec_hits;
         uint64_t exec_misses;
+        /* v4 Host context, guard-invalidation & adaptive deactivation stats. */
+        uint64_t counted_loop_regions;
+        uint64_t store_subscr_followed_regions;
+        uint64_t store_fused_regions;
+        uint64_t store_fused_exec_hits;
+        uint64_t loop_lifted_regions;
+        uint64_t loop_lifted_exec_hits;
+        uint64_t guard_invalidation_rejects;
+        uint64_t plans_deactivated;
     } crossjit_stats;
 
     PyObject *sysdict_copy;

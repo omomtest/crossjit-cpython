@@ -14,6 +14,36 @@ extern "C" {
 
 typedef struct CrossJitAnalysisState CrossJitAnalysisState;
 
+/* Host-encoded integer expression for zero-allocation STORE_SUBSCR resolution. */
+typedef enum {
+    CROSSJIT_INT_NONE = 0,
+    CROSSJIT_INT_CONST = 1,
+    CROSSJIT_INT_LOCAL = 2,
+    CROSSJIT_INT_LOCAL_PLUS_CONST = 3,
+} CrossJitIntExprKind;
+
+typedef struct {
+    uint8_t kind;
+    int16_t local;
+    Py_ssize_t offset;
+} CrossJitIntExpr;
+
+typedef struct {
+    uint8_t kind; /* PYJIT_SUBSCR_INDEX or PYJIT_SUBSCR_SLICE */
+    CrossJitIntExpr index;
+    CrossJitIntExpr start;
+    CrossJitIntExpr stop;
+    CrossJitIntExpr step;
+} CrossJitStoreDimPlan;
+
+typedef struct {
+    uint8_t enabled;
+    uint8_t is_tuple;
+    uint8_t ndim;
+    int16_t container_local;
+    CrossJitStoreDimPlan dims[PYJIT_STORE_MAX_DIMS];
+} CrossJitStoreTargetPlan;
+
 /* Owns one provider plan after a trace is published as an executor. */
 typedef struct {
     const PyJitProviderSpec *provider; /* borrowed static provider descriptor */
@@ -36,6 +66,16 @@ typedef struct {
      * encode local N as -(N + 1), except INT16_MIN for an owned constant. */
     int16_t input_sources[PYJIT_REGION_MAX_LIVE_INS];
     PyObject *input_constants[PYJIT_REGION_MAX_LIVE_INS]; /* owned or NULL */
+    /* Adaptive guard-miss deactivation (v4): prevents high-miss sites from
+     * paying repeated Provider guard overhead. */
+    uint32_t adaptive_guard_hits;
+    uint32_t adaptive_guard_misses;
+    uint8_t adaptive_deactivated;
+    /* In-place STORE_SUBSCR write-back fusion plan (v4 P0). */
+    CrossJitStoreTargetPlan store_target;
+    /* Host counted-loop lifting plan (v4 P1). */
+    uint8_t is_counted_loop;
+    PyJitLoopDesc loop_desc;
 } CrossJitExecutorPlan;
 
 struct _PyExecutorObject;
@@ -64,6 +104,7 @@ int _PyCrossJit_FormRegions(CrossJitAnalysisState *state,
                             _PyUOpInstruction *buffer, int length);
 int _PyCrossJit_RewriteRegions(CrossJitAnalysisState *state,
                                _PyUOpInstruction *buffer, int length);
+int _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length);
 
 /* Releases every plan exactly once when an executor is invalidated or freed. */
 void _PyCrossJit_ExecutorPlansClear(struct _PyExecutorObject *executor);
@@ -80,6 +121,13 @@ PyJitResult _PyCrossJit_ExecutorRunGuards(
 PyJitResult _PyCrossJit_ExecutorRunRegion(
     struct _PyExecutorObject *executor, uint32_t plan_index,
     PyObject *const *inputs, Py_ssize_t input_count, PyObject **result);
+PyJitResult _PyCrossJit_ExecutorRunStoreRegion(
+    struct _PyExecutorObject *executor, uint32_t plan_index,
+    _PyInterpreterFrame *frame,
+    PyObject *const *inputs, Py_ssize_t input_count);
+PyJitResult _PyCrossJit_ExecutorRunLoopRegion(
+    struct _PyExecutorObject *executor, uint32_t plan_index,
+    _PyInterpreterFrame *frame, PyObject *range_iter_obj);
 int _PyCrossJit_ExecutorPrepareInputs(
     struct _PyExecutorObject *executor, uint32_t plan_index,
     _PyInterpreterFrame *frame, _PyStackRef *stack_inputs,

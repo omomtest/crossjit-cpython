@@ -5540,6 +5540,17 @@
             break;
         }
 
+        case _EXT_STORE_REGION_EXEC: {
+            CHECK_STACK_BOUNDS(-oparg);
+            stack_pointer += -oparg;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _EXT_LOOP_REGION_EXEC: {
+            break;
+        }
+
         case _SWAP: {
             JitOptRef top;
             JitOptRef bottom;

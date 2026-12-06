@@ -21,7 +21,8 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 
-#define PYJIT_PROVIDER_ABI_VERSION 4u
+#define PYJIT_PROVIDER_ABI_VERSION 5u
+#define PYJIT_PROVIDER_ABI_VERSION_V4 4u
 #define PYJIT_CALL_DESCRIPTOR_VERSION 1u
 #define PYJIT_SINGLE_NODE_REGION_CAPABILITY 1
 #define PYJIT_REGION_MAX_NODES 12u
@@ -150,10 +151,120 @@ typedef struct {
     uint8_t materialized;
 } PyJitRegionValue;
 
+/* Explicit guard invalidation domains (ABI v5).  Providers declare which
+ * Host-observable events can invalidate a guard so the Host can mechanically
+ * verify intervening invalidation across a region. */
+typedef enum {
+    PYJIT_INV_NONE            = 0,
+    PYJIT_INV_OBJECT_IDENTITY = 1u << 0,
+    PYJIT_INV_ARG_METADATA    = 1u << 1,
+    PYJIT_INV_GLOBAL_STATE    = 1u << 2,
+    PYJIT_INV_BUFFER_CONTENT  = 1u << 3,
+} PyJitInvalidationMask;
+
+#define PYJIT_INV_ALL \
+    (PYJIT_INV_OBJECT_IDENTITY | PYJIT_INV_ARG_METADATA | \
+     PYJIT_INV_GLOBAL_STATE | PYJIT_INV_BUFFER_CONTENT)
+
+/* Host-side store-target descriptor for STORE_SUBSCR write-back fusion (ABI v5). */
+#define PYJIT_STORE_MAX_DIMS 8u
+
+typedef enum {
+    PYJIT_SUBSCR_INDEX = 1,
+    PYJIT_SUBSCR_SLICE = 2,
+} PyJitSubscriptKind;
+
+typedef struct {
+    PyJitSubscriptKind kind;
+    Py_ssize_t index;
+    Py_ssize_t start;
+    Py_ssize_t stop;
+    Py_ssize_t step;
+    uint8_t has_start;
+    uint8_t has_stop;
+    uint8_t has_step;
+} PyJitSubscriptDim;
+
+typedef struct {
+    PyObject *container;   /* borrowed target container */
+    uint8_t is_tuple;      /* 1 if tuple subscript, 0 if single dim */
+    uint8_t ndim;          /* 1..PYJIT_STORE_MAX_DIMS */
+    PyJitSubscriptDim dims[PYJIT_STORE_MAX_DIMS];
+} PyJitStoreTarget;
+
+/* Host-side counted-loop lifting descriptor (ABI v5). */
+#define PYJIT_LOOP_MAX_DIMS 4u
+
+typedef enum {
+    PYJIT_LOOP_KIND_REDUCE_UNARY      = 1, /* acc op= fn(arr[idx(iv)...]) */
+    PYJIT_LOOP_KIND_AFFINE_RECURRENCE = 2, /* arr[i,j] op1= arr[i,j+d]; arr[i,j] op2= c */
+} PyJitCountedLoopKind;
+
+typedef struct {
+    int8_t iv_coeff;       /* 0 or 1 */
+    int16_t local;         /* >= 0 if invariant local index, -1 if none */
+    Py_ssize_t offset;     /* constant offset (e.g. -1 in j - 1) */
+} PyJitAffineIndex;
+
+typedef struct {
+    PyJitCountedLoopKind kind;
+    int16_t iv_local;
+    int16_t acc_local;
+    int16_t arr_local;
+    uint8_t ndim;
+    PyJitAffineIndex idx[PYJIT_LOOP_MAX_DIMS];
+    PyJitAffineIndex src_idx[PYJIT_LOOP_MAX_DIMS];
+    int reduce_op;
+    int second_op;
+    PyObject *callable;    /* owned by plan, borrowed during execution */
+    double const_val;
+    uint8_t has_const;
+} PyJitLoopDesc;
+
+typedef struct {
+    const PyJitLoopDesc *desc;
+    Py_ssize_t start;
+    Py_ssize_t step;
+    Py_ssize_t len;
+    PyObject *arr;
+    PyObject *acc_in;
+    Py_ssize_t inv_locals[PYJIT_LOOP_MAX_DIMS];
+    PyObject **acc_out;
+    Py_ssize_t *completed;
+} PyJitLoopExecArgs;
+
+/* Host-side control-flow and observability context (ABI v5). */
+typedef enum {
+    PYJIT_REGION_STRAIGHT_LINE     = 1,
+    PYJIT_REGION_COUNTED_LOOP_BODY = 2,
+} PyJitRegionKind;
+
+typedef struct {
+    uint32_t struct_size;
+    PyJitRegionKind kind;
+    uint8_t in_counted_loop;
+    uint8_t store_subscr_follows;
+    uint16_t loop_invariant_input_mask;
+} PyJitRegionContext;
+
+/* Minimal Provider->Host safety boundary contract (ABI v5). */
+typedef struct {
+    uint32_t struct_size;
+    uint8_t reads_arg_mask;
+    uint8_t writes_arg_mask;
+    uint8_t may_call_host;
+    uint8_t may_release_gil;
+    uint8_t may_raise;
+    uint8_t fresh_output;
+    uint8_t rollback_mode;
+    PyTypeObject *exact_result_type;
+} PyJitEffectContract;
+
 /* Provider-private assumption.  CPython treats kind/key/payload as opaque,
- * uses dependency identities to place the guard, canonicalizes equivalent
- * assumptions by kind/dependencies/key, and unions semantic_property_mask
- * when several projected properties share that canonical assumption. */
+ * uses dependency identities to place the guard, validates intervening
+ * invalidation via invalidation_mask, canonicalizes equivalent assumptions by
+ * kind/dependencies/key, and unions semantic_property_mask and
+ * invalidation_mask when several properties share that canonical assumption. */
 typedef struct {
     uint32_t kind;
     const PyJitValueRef *const *dependencies;
@@ -163,6 +274,7 @@ typedef struct {
     size_t canonical_key_size;
     const void *payload;
     size_t payload_size;
+    uint32_t invalidation_mask;
 } PyJitAssumption;
 
 typedef enum {
@@ -244,6 +356,20 @@ typedef struct {
      * effect or escape legality; Host still independently proves a region.
      * Absent/zero retains the historical multi-node discovery envelope. */
     uint8_t supports_single_node_regions;
+    /* Optional, size-gated v5 store-fusion tail. Executes the region and
+     * writes directly into target->container[target->dims] in place, avoiding
+     * temporary output allocation and copy. Must leave target->container
+     * unmodified on guard MISS or exception. */
+    PyJitResult (*run_store_region)(PyJitGuardPlan *guards,
+                                    PyJitExecPlan *plan,
+                                    PyObject *const *inputs,
+                                    Py_ssize_t input_count,
+                                    const PyJitStoreTarget *target,
+                                    PyJitResult *guard_status);
+    /* Optional, size-gated v5 counted-loop lifting tail. Executes up to
+     * args->len iterations natively and reports exact *args->completed count
+     * so Host can resume from the exact next iteration on MISS/FPE. */
+    PyJitResult (*run_counted_loop)(const PyJitLoopExecArgs *args);
 } PyJitProviderSpec;
 
 PyAPI_FUNC(int) PyJit_RegisterProvider(const PyJitProviderSpec *spec);
@@ -283,6 +409,10 @@ PyAPI_FUNC(const PyJitRegionValue *) PyJit_RegionGetResult(
     const PyJitRegionView *region, uint8_t index);
 PyAPI_FUNC(uint64_t) PyJit_RegionGetStructuralFingerprint(
     const PyJitRegionView *region);
+PyAPI_FUNC(int) PyJit_RegionGetContext(
+    const PyJitRegionView *region, PyJitRegionContext *out);
+PyAPI_FUNC(int) PyJit_NodeGetEffectContract(
+    const PyJitNodeRef *node, PyJitEffectContract *out);
 
 #endif /* !Py_LIMITED_API */
 

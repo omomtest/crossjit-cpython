@@ -6051,6 +6051,48 @@ dummy_func(
             res = PyStackRef_FromPyObjectSteal(result);
         }
 
+        /* A generic provider store-fused execution uop.  Executes the region
+         * and writes directly into a Host-resolved subscript target without
+         * materializing a temporary result.  Closes inputs only on HIT. */
+        op(_EXT_STORE_REGION_EXEC, (plan_index/1, args[oparg] -- )) {
+            EXIT_IF(oparg > PYJIT_REGION_MAX_LIVE_INS);
+            PyObject *inputs[PYJIT_REGION_MAX_LIVE_INS];
+            int input_count = _PyCrossJit_ExecutorPrepareInputs(
+                current_executor, (uint32_t)plan_index, frame, args, oparg,
+                inputs, PYJIT_REGION_MAX_LIVE_INS);
+            EXIT_IF(input_count < 0);
+            PyJitResult status = _PyCrossJit_ExecutorRunStoreRegion(
+                current_executor, (uint32_t)plan_index, frame,
+                inputs, input_count);
+            if (status == PYJIT_RESULT_ERROR) {
+                ERROR_NO_POP();
+            }
+            EXIT_IF(status != PYJIT_RESULT_HIT);
+            for (int i = oparg; --i >= 0;) {
+                _PyStackRef input = args[i];
+                args[i] = PyStackRef_NULL;
+                PyStackRef_XCLOSE(input);
+            }
+            DEAD(args);
+            INPUTS_DEAD();
+        }
+
+        /* A generic provider counted-loop lifting uop. Replaces _ITER_CHECK_RANGE
+         * in-place, runs the counted loop natively, and leaves exact remaining
+         * iterations in the range iterator for _ITER_JUMP_RANGE / fallback. */
+        op(_EXT_LOOP_REGION_EXEC, (plan_index/1, iter, null_or_index -- iter, null_or_index)) {
+            PyObject *iter_obj = PyStackRef_AsPyObjectBorrow(iter);
+            EXIT_IF(Py_TYPE(iter_obj) != &PyRangeIter_Type);
+#ifdef Py_GIL_DISABLED
+            EXIT_IF(!_PyObject_IsUniquelyReferenced(iter_obj));
+#endif
+            PyJitResult status = _PyCrossJit_ExecutorRunLoopRegion(
+                current_executor, (uint32_t)plan_index, frame, iter_obj);
+            if (status == PYJIT_RESULT_ERROR) {
+                ERROR_NO_POP();
+            }
+        }
+
         /* CrossJIT transfer functions may need the observed properties of
          * both operands.  The optimizer still discards the objects unless an
          * exact-type provider is registered for this operation. */

@@ -380,6 +380,8 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_BINARY_OP] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_EXT_GUARD] = HAS_ARG_FLAG | HAS_EXIT_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_EXT_REGION_EXEC] = HAS_ARG_FLAG | HAS_EXIT_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
+    [_EXT_STORE_REGION_EXEC] = HAS_ARG_FLAG | HAS_EXIT_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
+    [_EXT_LOOP_REGION_EXEC] = HAS_EXIT_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_SWAP_2] = HAS_PURE_FLAG,
     [_SWAP_3] = HAS_PURE_FLAG,
     [_SWAP] = HAS_ARG_FLAG | HAS_PURE_FLAG,
@@ -3576,6 +3578,24 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { -1, -1, -1 },
         },
     },
+    [_EXT_STORE_REGION_EXEC] = {
+        .best = { 0, 0, 0, 0 },
+        .entries = {
+            { 0, 0, _EXT_STORE_REGION_EXEC_r00 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+        },
+    },
+    [_EXT_LOOP_REGION_EXEC] = {
+        .best = { 2, 2, 2, 2 },
+        .entries = {
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+            { 2, 2, _EXT_LOOP_REGION_EXEC_r22 },
+            { -1, -1, -1 },
+        },
+    },
     [_SWAP_2] = {
         .best = { 0, 1, 2, 3 },
         .entries = {
@@ -4746,6 +4766,8 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_BINARY_OP_r23] = _BINARY_OP,
     [_EXT_GUARD_r00] = _EXT_GUARD,
     [_EXT_REGION_EXEC_r01] = _EXT_REGION_EXEC,
+    [_EXT_STORE_REGION_EXEC_r00] = _EXT_STORE_REGION_EXEC,
+    [_EXT_LOOP_REGION_EXEC_r22] = _EXT_LOOP_REGION_EXEC,
     [_SWAP_2_r02] = _SWAP_2,
     [_SWAP_2_r12] = _SWAP_2,
     [_SWAP_2_r22] = _SWAP_2,
@@ -5288,8 +5310,12 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_EXPAND_METHOD_KW_r11] = "_EXPAND_METHOD_KW_r11",
     [_EXT_GUARD] = "_EXT_GUARD",
     [_EXT_GUARD_r00] = "_EXT_GUARD_r00",
+    [_EXT_LOOP_REGION_EXEC] = "_EXT_LOOP_REGION_EXEC",
+    [_EXT_LOOP_REGION_EXEC_r22] = "_EXT_LOOP_REGION_EXEC_r22",
     [_EXT_REGION_EXEC] = "_EXT_REGION_EXEC",
     [_EXT_REGION_EXEC_r01] = "_EXT_REGION_EXEC_r01",
+    [_EXT_STORE_REGION_EXEC] = "_EXT_STORE_REGION_EXEC",
+    [_EXT_STORE_REGION_EXEC_r00] = "_EXT_STORE_REGION_EXEC_r00",
     [_FATAL_ERROR] = "_FATAL_ERROR",
     [_FATAL_ERROR_r00] = "_FATAL_ERROR_r00",
     [_FATAL_ERROR_r11] = "_FATAL_ERROR_r11",
@@ -6980,6 +7006,10 @@ int _PyUop_num_popped(int opcode, int oparg)
             return 0;
         case _EXT_REGION_EXEC:
             return oparg;
+        case _EXT_STORE_REGION_EXEC:
+            return oparg;
+        case _EXT_LOOP_REGION_EXEC:
+            return 0;
         case _SWAP_2:
             return 0;
         case _SWAP_3:
