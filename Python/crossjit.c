@@ -162,60 +162,151 @@ _PyCrossJit_AnalysisFree(CrossJitAnalysisState *state)
     PyMem_Free(state);
 }
 
-/* Returns the lazily created exact-key registry for one interpreter. */
-static PyObject *
-registry_get(PyInterpreterState *interp, int create)
+/* Native C open-addressing hash table for zero-allocation O(1) provider lookup (P1.4). */
+typedef struct {
+    PyJitProviderKey key;
+    const PyJitProviderSpec *spec;
+    uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
+} CrossJitRegSlot;
+
+#define CROSSJIT_MAX_PROVIDERS 32
+
+typedef struct {
+    CrossJitRegSlot *slots;
+    size_t capacity; /* power of 2 */
+    size_t count;
+    const PyJitProviderSpec *providers[CROSSJIT_MAX_PROVIDERS];
+    size_t provider_count;
+} CrossJitRegistry;
+
+static inline uint64_t
+crossjit_hash_key(const PyJitProviderKey *k)
 {
-    if (interp->crossjit_provider_registry != NULL || !create) {
-        return interp->crossjit_provider_registry;
+    uint64_t h = (uint64_t)k->kind * UINT64_C(0x9e3779b97f4a7c15);
+    if (k->kind == PYJIT_KEY_CALLABLE) {
+        h ^= (uint64_t)(uintptr_t)k->callable * UINT64_C(0xbf58476d1ce4e5b9);
     }
-    PyMutex_Lock(&interp->crossjit_provider_registry_mutex);
-    if (interp->crossjit_provider_registry == NULL) {
-        interp->crossjit_provider_registry = PyDict_New();
+    else {
+        h ^= (uint64_t)(uintptr_t)k->left_type * UINT64_C(0xbf58476d1ce4e5b9);
+        h ^= (uint64_t)(uintptr_t)k->right_type * UINT64_C(0x94d049bb133111eb);
+        h ^= (uint64_t)(uint32_t)k->operation * UINT64_C(0x517cc1b727220a95);
     }
-    PyMutex_Unlock(&interp->crossjit_provider_registry_mutex);
-    return interp->crossjit_provider_registry;
+    h ^= h >> 30;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    return h;
 }
 
-/* Builds a value-only dictionary key without retaining provider objects. */
-static PyObject *
-provider_key(const PyJitProviderKey *key)
+static inline int
+crossjit_key_eq(const PyJitProviderKey *a, const PyJitProviderKey *b)
 {
-    PyObject *kind = PyLong_FromLong(key->kind);
-    PyObject *a = NULL, *b = NULL, *op = NULL, *result = NULL;
-    if (kind == NULL) {
-        return NULL;
+    if (a->kind != b->kind) {
+        return 0;
     }
+    if (a->kind == PYJIT_KEY_CALLABLE) {
+        return a->callable == b->callable;
+    }
+    return a->operation == b->operation &&
+           a->left_type == b->left_type &&
+           a->right_type == b->right_type;
+}
+
+static void
+crossjit_registry_capsule_destructor(PyObject *capsule)
+{
+    CrossJitRegistry *reg = (CrossJitRegistry *)PyCapsule_GetPointer(
+        capsule, CROSSJIT_CAPSULE);
+    if (reg != NULL) {
+        PyMem_Free(reg->slots);
+        PyMem_Free(reg);
+    }
+}
+
+static CrossJitRegistry *
+registry_get(PyInterpreterState *interp, int create)
+{
+    if (interp->crossjit_provider_registry == NULL) {
+        if (!create) {
+            return NULL;
+        }
+        PyMutex_Lock(&interp->crossjit_provider_registry_mutex);
+        if (interp->crossjit_provider_registry == NULL) {
+            CrossJitRegistry *reg = PyMem_Calloc(1, sizeof(*reg));
+            if (reg != NULL) {
+                reg->capacity = 512;
+                reg->slots = PyMem_Calloc(reg->capacity, sizeof(CrossJitRegSlot));
+                if (reg->slots == NULL) {
+                    PyMem_Free(reg);
+                    reg = NULL;
+                }
+            }
+            if (reg != NULL) {
+                PyObject *cap = PyCapsule_New(
+                    reg, CROSSJIT_CAPSULE, crossjit_registry_capsule_destructor);
+                if (cap == NULL) {
+                    PyMem_Free(reg->slots);
+                    PyMem_Free(reg);
+                }
+                else {
+                    interp->crossjit_provider_registry = cap;
+                }
+            }
+            else {
+                PyErr_NoMemory();
+            }
+        }
+        PyMutex_Unlock(&interp->crossjit_provider_registry_mutex);
+        if (interp->crossjit_provider_registry == NULL) {
+            return NULL;
+        }
+    }
+    return (CrossJitRegistry *)PyCapsule_GetPointer(
+        interp->crossjit_provider_registry, CROSSJIT_CAPSULE);
+}
+
+static int
+crossjit_registry_grow(CrossJitRegistry *reg)
+{
+    size_t new_cap = reg->capacity * 2;
+    CrossJitRegSlot *new_slots = PyMem_Calloc(new_cap, sizeof(CrossJitRegSlot));
+    if (new_slots == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < reg->capacity; i++) {
+        if (reg->slots[i].state == 1) {
+            size_t idx = (size_t)crossjit_hash_key(&reg->slots[i].key) & mask;
+            while (new_slots[idx].state == 1) {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = reg->slots[i];
+        }
+    }
+    PyMem_Free(reg->slots);
+    reg->slots = new_slots;
+    reg->capacity = new_cap;
+    return 0;
+}
+
+static int
+crossjit_validate_key(const PyJitProviderKey *key)
+{
     if (key->kind == PYJIT_KEY_CALLABLE) {
         if (key->callable == NULL) {
             PyErr_SetString(PyExc_ValueError, "callable provider key has no callable");
-            goto done;
-        }
-        a = PyLong_FromVoidPtr(key->callable);
-        if (a != NULL) {
-            result = PyTuple_Pack(2, kind, a);
+            return -1;
         }
     }
     else {
         if (key->left_type == NULL ||
-            ((key->kind == PYJIT_KEY_BINARY ||
-              key->kind == PYJIT_KEY_COMPARE) && key->right_type == NULL)) {
+            ((key->kind == PYJIT_KEY_BINARY || key->kind == PYJIT_KEY_COMPARE) &&
+             key->right_type == NULL)) {
             PyErr_SetString(PyExc_ValueError, "type provider key is incomplete");
-            goto done;
-        }
-        a = PyLong_FromVoidPtr(key->left_type);
-        b = PyLong_FromVoidPtr(key->right_type);
-        op = PyLong_FromLong(key->operation);
-        if (a != NULL && b != NULL && op != NULL) {
-            result = PyTuple_Pack(4, kind, a, b, op);
+            return -1;
         }
     }
-done:
-    Py_XDECREF(kind);
-    Py_XDECREF(a);
-    Py_XDECREF(b);
-    Py_XDECREF(op);
-    return result;
+    return 0;
 }
 
 /* Checks the ABI boundary before a provider becomes visible to tracing. */
@@ -255,38 +346,51 @@ PyJit_RegisterProvider(const PyJitProviderSpec *spec)
         PyErr_SetString(PyExc_RuntimeError, "no current thread state");
         return -1;
     }
-    PyObject *registry = registry_get(tstate->interp, 1);
-    if (registry == NULL) {
+    CrossJitRegistry *reg = registry_get(tstate->interp, 1);
+    if (reg == NULL) {
         return -1;
     }
     for (size_t i = 0; i < spec->key_count; i++) {
-        PyObject *key = provider_key(&spec->keys[i]);
-        if (key == NULL) {
+        if (crossjit_validate_key(&spec->keys[i]) < 0) {
             return -1;
         }
-        PyObject *item = PyDict_GetItemWithError(registry, key);
-        if (item != NULL) {
-            const PyJitProviderSpec *old = PyCapsule_GetPointer(item, CROSSJIT_CAPSULE);
-            Py_DECREF(key);
-            if (old == spec) {
-                continue;
-            }
-            if (!PyErr_Occurred()) {
+        if ((reg->count + 1) * 2 >= reg->capacity &&
+            crossjit_registry_grow(reg) < 0) {
+            return -1;
+        }
+        size_t mask = reg->capacity - 1;
+        size_t idx = (size_t)crossjit_hash_key(&spec->keys[i]) & mask;
+        size_t first_tomb = SIZE_MAX;
+        while (reg->slots[idx].state != 0) {
+            if (reg->slots[idx].state == 1 &&
+                crossjit_key_eq(&reg->slots[idx].key, &spec->keys[i])) {
+                if (reg->slots[idx].spec == spec) {
+                    goto next_key;
+                }
                 PyErr_SetString(PyExc_ValueError, "conflicting CrossJIT provider key");
+                return -1;
             }
-            return -1;
+            if (reg->slots[idx].state == 2 && first_tomb == SIZE_MAX) {
+                first_tomb = idx;
+            }
+            idx = (idx + 1) & mask;
         }
-        if (PyErr_Occurred()) {
-            Py_DECREF(key);
-            return -1;
+        size_t target = (first_tomb != SIZE_MAX) ? first_tomb : idx;
+        reg->slots[target].key = spec->keys[i];
+        reg->slots[target].spec = spec;
+        reg->slots[target].state = 1;
+        reg->count++;
+    next_key:;
+    }
+    int seen = 0;
+    for (size_t p = 0; p < reg->provider_count; p++) {
+        if (reg->providers[p] == spec) {
+            seen = 1;
+            break;
         }
-        PyObject *capsule = PyCapsule_New((void *)spec, CROSSJIT_CAPSULE, NULL);
-        int rc = capsule == NULL ? -1 : PyDict_SetItem(registry, key, capsule);
-        Py_XDECREF(capsule);
-        Py_DECREF(key);
-        if (rc < 0) {
-            return -1;
-        }
+    }
+    if (!seen && reg->provider_count < CROSSJIT_MAX_PROVIDERS) {
+        reg->providers[reg->provider_count++] = spec;
     }
     return 0;
 }
@@ -303,72 +407,96 @@ PyJit_UnregisterProvider(const PyJitProviderSpec *spec)
         PyErr_SetString(PyExc_RuntimeError, "no current thread state");
         return -1;
     }
-    PyObject *registry = registry_get(tstate->interp, 0);
-    if (registry == NULL) {
+    CrossJitRegistry *reg = registry_get(tstate->interp, 0);
+    if (reg == NULL) {
         return 0;
     }
+    size_t mask = reg->capacity - 1;
     for (size_t i = 0; i < spec->key_count; i++) {
-        PyObject *key = provider_key(&spec->keys[i]);
-        if (key == NULL) {
+        if (crossjit_validate_key(&spec->keys[i]) < 0) {
             return -1;
         }
-        PyObject *item = PyDict_GetItemWithError(registry, key);
-        if (item != NULL && PyCapsule_GetPointer(item, CROSSJIT_CAPSULE) == spec) {
-            if (PyDict_DelItem(registry, key) < 0) {
-                Py_DECREF(key);
-                return -1;
+        size_t idx = (size_t)crossjit_hash_key(&spec->keys[i]) & mask;
+        while (reg->slots[idx].state != 0) {
+            if (reg->slots[idx].state == 1 &&
+                crossjit_key_eq(&reg->slots[idx].key, &spec->keys[i]) &&
+                reg->slots[idx].spec == spec) {
+                reg->slots[idx].state = 2;
+                reg->slots[idx].spec = NULL;
+                if (reg->count > 0) reg->count--;
+                break;
             }
+            idx = (idx + 1) & mask;
         }
-        else if (PyErr_Occurred()) {
-            Py_DECREF(key);
-            return -1;
+    }
+    for (size_t p = 0; p < reg->provider_count; p++) {
+        if (reg->providers[p] == spec) {
+            reg->providers[p] = reg->providers[--reg->provider_count];
+            break;
         }
-        Py_DECREF(key);
     }
     return 0;
 }
 
-/* Performs one exact lookup; it never scans the provider population. */
+/* Performs one exact O(1) zero-allocation C hash lookup. */
 static const PyJitProviderSpec *
 lookup(PyInterpreterState *interp, const PyJitProviderKey *key)
 {
-    PyObject *registry = registry_get(interp, 0);
-    if (registry == NULL) {
+    CrossJitRegistry *reg = registry_get(interp, 0);
+    if (reg == NULL || reg->count == 0) {
         return NULL;
     }
-    PyObject *dict_key = provider_key(key);
-    if (dict_key == NULL) {
-        PyErr_Clear();
-        return NULL;
+    size_t mask = reg->capacity - 1;
+    size_t idx = (size_t)crossjit_hash_key(key) & mask;
+    while (reg->slots[idx].state != 0) {
+        if (reg->slots[idx].state == 1 &&
+            crossjit_key_eq(&reg->slots[idx].key, key)) {
+            return reg->slots[idx].spec;
+        }
+        idx = (idx + 1) & mask;
     }
-    PyObject *item = PyDict_GetItemWithError(registry, dict_key);
-    Py_DECREF(dict_key);
-    if (item == NULL) {
-        PyErr_Clear();
-        return NULL;
+    return NULL;
+}
+
+/* Cached process-level env flags (P1.3): eliminates hot-path Py_GETENV scans. */
+static int g_crossjit_env_mode = -1; /* -1=unset, 0=off, 1=on, 2=semantics */
+static int g_crossjit_no_adaptive = -1;
+
+static void
+crossjit_refresh_env_cache(void)
+{
+    const char *v = Py_GETENV("PYTHON_JIT_CROSSJIT");
+    if (v != NULL && strcmp(v, "1") == 0) {
+        g_crossjit_env_mode = 1;
     }
-    const PyJitProviderSpec *spec = PyCapsule_GetPointer(item, CROSSJIT_CAPSULE);
-    if (spec == NULL) {
-        PyErr_Clear();
+    else if (v != NULL && strcmp(v, "semantics") == 0) {
+        g_crossjit_env_mode = 2;
     }
-    return spec;
+    else {
+        g_crossjit_env_mode = 0;
+    }
+    const char *na = Py_GETENV("PYTHON_JIT_CROSSJIT_NO_ADAPTIVE");
+    g_crossjit_no_adaptive = (na != NULL && strcmp(na, "1") == 0) ? 1 : 0;
 }
 
 /* Returns whether semantic analysis is enabled for this process. */
 int
 _PyCrossJit_IsEnabled(void)
 {
-    const char *value = Py_GETENV("PYTHON_JIT_CROSSJIT");
-    return value != NULL &&
-           (strcmp(value, "1") == 0 || strcmp(value, "semantics") == 0);
+    if (g_crossjit_env_mode < 0) {
+        crossjit_refresh_env_cache();
+    }
+    return g_crossjit_env_mode != 0;
 }
 
 /* Returns whether analysis should run while region lowering stays disabled. */
 int
 _PyCrossJit_IsSemanticsOnly(void)
 {
-    const char *value = Py_GETENV("PYTHON_JIT_CROSSJIT");
-    return value != NULL && strcmp(value, "semantics") == 0;
+    if (g_crossjit_env_mode < 0) {
+        crossjit_refresh_env_cache();
+    }
+    return g_crossjit_env_mode == 2;
 }
 
 /* Finds the exact unary operand type and operation registration. */
@@ -393,11 +521,11 @@ _PyCrossJit_LookupCompareProvider(PyInterpreterState *interp,
 static int
 crossjit_callable_equal(PyObject *left, PyObject *right)
 {
-    if (left==right) return 1;
+    if (left == right) return 1;
     return left && right && PyCFunction_CheckExact(left) && PyCFunction_CheckExact(right) &&
-        PyCFunction_GET_FUNCTION(left)==PyCFunction_GET_FUNCTION(right) &&
-        PyCFunction_GET_SELF(left)==PyCFunction_GET_SELF(right) &&
-        PyCFunction_GET_FLAGS(left)==PyCFunction_GET_FLAGS(right);
+           PyCFunction_GET_SELF(left) == PyCFunction_GET_SELF(right) &&
+           PyCFunction_GET_FUNCTION(left) == PyCFunction_GET_FUNCTION(right) &&
+           PyCFunction_GET_FLAGS(left) == PyCFunction_GET_FLAGS(right);
 }
 
 /* Finds a registration for the exact callable object identity. */
@@ -405,18 +533,21 @@ const PyJitProviderSpec *
 _PyCrossJit_LookupCallableProvider(PyInterpreterState *interp, PyObject *callable)
 {
     PyJitProviderKey key = {PYJIT_KEY_CALLABLE, 0, NULL, NULL, callable};
-    const PyJitProviderSpec *found=callable != NULL ? lookup(interp, &key) : NULL;
-    if (found || !callable || !PyCFunction_CheckExact(callable)) return found;
-    PyObject *registry=registry_get(interp,0);
-    if (!registry) return NULL;
-    Py_ssize_t pos=0;
-    PyObject *entry_key,*capsule;
-    while (PyDict_Next(registry,&pos,&entry_key,&capsule)) {
-        const PyJitProviderSpec *spec=PyCapsule_GetPointer(capsule,CROSSJIT_CAPSULE);
-        if (!spec) return NULL;
-        for (size_t i=0;i<spec->key_count;i++) {
-            if (spec->keys[i].kind==PYJIT_KEY_CALLABLE &&
-                    crossjit_callable_equal(callable,spec->keys[i].callable)) return spec;
+    const PyJitProviderSpec *found = callable != NULL ? lookup(interp, &key) : NULL;
+    if (found || !callable || !PyCFunction_CheckExact(callable)) {
+        return found;
+    }
+    CrossJitRegistry *reg = registry_get(interp, 0);
+    if (reg == NULL) {
+        return NULL;
+    }
+    for (size_t p = 0; p < reg->provider_count; p++) {
+        const PyJitProviderSpec *spec = reg->providers[p];
+        for (size_t i = 0; i < spec->key_count; i++) {
+            if (spec->keys[i].kind == PYJIT_KEY_CALLABLE &&
+                crossjit_callable_equal(callable, spec->keys[i].callable)) {
+                return spec;
+            }
         }
     }
     return NULL;
@@ -427,22 +558,28 @@ _PyCrossJit_LookupCallableProvider(PyInterpreterState *interp, PyObject *callabl
 static PyObject *
 crossjit_registered_method(PyObject *descriptor, PyObject *receiver)
 {
-    if (!descriptor || !receiver || !Py_IS_TYPE(descriptor,&PyMethodDescr_Type)) return NULL;
-    PyMethodDescrObject *method=(PyMethodDescrObject *)descriptor;
-    if (Py_TYPE(receiver)!=method->d_common.d_type) return NULL;
-    PyObject *registry=registry_get(_PyInterpreterState_GET(),0);
-    if (!registry) return NULL;
-    Py_ssize_t pos=0;
-    PyObject *key,*capsule;
-    while (PyDict_Next(registry,&pos,&key,&capsule)) {
-        const PyJitProviderSpec *spec=PyCapsule_GetPointer(capsule,CROSSJIT_CAPSULE);
-        if (!spec) return NULL;
-        for (size_t i=0;i<spec->key_count;i++) {
-            PyObject *bound=spec->keys[i].callable;
-            if (spec->keys[i].kind==PYJIT_KEY_CALLABLE && bound && PyCFunction_CheckExact(bound) &&
-                PyCFunction_GET_SELF(bound)==receiver &&
-                PyCFunction_GET_FUNCTION(bound)==method->d_method->ml_meth &&
-                PyCFunction_GET_FLAGS(bound)==method->d_method->ml_flags) return bound;
+    if (!descriptor || !receiver || !Py_IS_TYPE(descriptor, &PyMethodDescr_Type)) {
+        return NULL;
+    }
+    PyMethodDescrObject *method = (PyMethodDescrObject *)descriptor;
+    if (Py_TYPE(receiver) != method->d_common.d_type) {
+        return NULL;
+    }
+    CrossJitRegistry *reg = registry_get(_PyInterpreterState_GET(), 0);
+    if (reg == NULL) {
+        return NULL;
+    }
+    for (size_t p = 0; p < reg->provider_count; p++) {
+        const PyJitProviderSpec *spec = reg->providers[p];
+        for (size_t i = 0; i < spec->key_count; i++) {
+            PyObject *bound = spec->keys[i].callable;
+            if (spec->keys[i].kind == PYJIT_KEY_CALLABLE && bound &&
+                PyCFunction_CheckExact(bound) &&
+                PyCFunction_GET_SELF(bound) == receiver &&
+                PyCFunction_GET_FUNCTION(bound) == method->d_method->ml_meth &&
+                PyCFunction_GET_FLAGS(bound) == method->d_method->ml_flags) {
+                return bound;
+            }
         }
     }
     return NULL;
@@ -562,6 +699,7 @@ _PyCrossJit_GetStats(PyInterpreterState *interp)
 PyAPI_FUNC(void)
 _PyCrossJit_ResetStats(PyInterpreterState *interp)
 {
+    crossjit_refresh_env_cache();
     memset(&interp->crossjit_stats, 0, sizeof(interp->crossjit_stats));
     if (interp->crossjit_host_proof_cache != NULL) {
         PyDict_Clear(interp->crossjit_host_proof_cache);
@@ -735,8 +873,10 @@ _PyCrossJit_ExecutorPlansClear(_PyExecutorObject *executor)
 static inline int
 crossjit_adaptive_disabled(void)
 {
-    const char *env = Py_GETENV("PYTHON_JIT_CROSSJIT_NO_ADAPTIVE");
-    return env != NULL && strcmp(env, "1") == 0;
+    if (g_crossjit_no_adaptive < 0) {
+        crossjit_refresh_env_cache();
+    }
+    return g_crossjit_no_adaptive;
 }
 
 static inline void
@@ -2157,13 +2297,24 @@ _PyCrossJit_FormRegions(CrossJitAnalysisState *state,
                     break;
                 }
             }
+            uint16_t inv_mask = 0;
+            if (has_range_iter && has_jump_to_top) {
+                for (uint8_t inp = 0; inp < candidate.input_count && inp < 16; inp++) {
+                    PyObject *obs = candidate.inputs[inp].value != NULL ?
+                        candidate.inputs[inp].value->observed : NULL;
+                    if (obs != NULL && (PyFloat_CheckExact(obs) || PyLong_CheckExact(obs) ||
+                                        obs == Py_None || PyBool_Check(obs))) {
+                        inv_mask |= (uint16_t)(1u << inp);
+                    }
+                }
+            }
             candidate.context = (PyJitRegionContext){
                 .struct_size = sizeof(PyJitRegionContext),
                 .kind = (has_range_iter && has_jump_to_top) ?
                     PYJIT_REGION_COUNTED_LOOP_BODY : PYJIT_REGION_STRAIGHT_LINE,
                 .in_counted_loop = (uint8_t)(has_range_iter && has_jump_to_top),
                 .store_subscr_follows = (uint8_t)has_trailing_store,
-                .loop_invariant_input_mask = 0,
+                .loop_invariant_input_mask = inv_mask,
             };
             if (candidate.results[0].value == NULL ||
                 host_proof_cache_observe(state, &candidate) < 0) {
