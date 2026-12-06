@@ -1739,7 +1739,16 @@ node_is_virtualizable(const CrossJitNode *node)
            !summary->may_release_gil;
 }
 
-/* Returns whether a following node consumes a definition's result. */
+static int
+node_is_single_node_admissible(const CrossJitNode *node)
+{
+    if (node_is_virtualizable(node)) {
+        return 1;
+    }
+    const PyJitSemanticSummary *s = &node->handle.summary;
+    return s->mutation == PYJIT_MUTATION_ARGUMENT &&
+           !s->may_call_host && !s->may_release_gil;
+}
 static int
 node_uses_result(const CrossJitNode *node, const CrossJitNode *definition)
 {
@@ -2251,7 +2260,7 @@ _PyCrossJit_FormRegions(CrossJitAnalysisState *state,
                         first, end - first);
             }
             if (!region_is_closed_dag(state, first, end) ||
-                (end - first == 1 && !node_is_virtualizable(head))) {
+                (end - first == 1 && !node_is_single_node_admissible(head))) {
                 end--;
                 continue;
             }
@@ -4244,7 +4253,7 @@ _PyCrossJit_RewriteRegions(CrossJitAnalysisState *state,
             suffix.proof.node_count = suffix.node_count;
             suffix.proof.result_count = 1;
             suffix.proof.virtual_value_count = suffix.node_count - 1;
-            if (!suffix.results[0].value || (count==1 && !node_is_virtualizable(&state->nodes[suffix.first_node])) ||
+            if (!suffix.results[0].value || (count==1 && !node_is_single_node_admissible(&state->nodes[suffix.first_node])) ||
                 !region_is_closed_dag(state, suffix.first_node,
                                       suffix.first_node + suffix.node_count) ||
                 !region_collect_inputs(state, &suffix)) {
