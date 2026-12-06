@@ -36,6 +36,7 @@ typedef struct PyJitNodeRef PyJitNodeRef;
 typedef struct PyJitRegionView PyJitRegionView;
 typedef struct PyJitGuardPlan PyJitGuardPlan;
 typedef struct PyJitExecPlan PyJitExecPlan;
+typedef struct PyJitLoopPlan PyJitLoopPlan;
 
 typedef enum {
     PYJIT_RESULT_ERROR = -1,
@@ -192,13 +193,13 @@ typedef struct {
     PyJitSubscriptDim dims[PYJIT_STORE_MAX_DIMS];
 } PyJitStoreTarget;
 
-/* Host-side counted-loop lifting descriptor (ABI v5). */
+/* Host-side domain-agnostic counted-loop skeleton (ABI v5).
+ * Host extracts only the range induction variable, loop-invariant locals, and
+ * generic update statements; Providers classify and lower domain patterns via
+ * prepare_counted_loop / run_counted_loop. */
 #define PYJIT_LOOP_MAX_DIMS 4u
-
-typedef enum {
-    PYJIT_LOOP_KIND_REDUCE_UNARY      = 1, /* acc op= fn(arr[idx(iv)...]) */
-    PYJIT_LOOP_KIND_AFFINE_RECURRENCE = 2, /* arr[i,j] op1= arr[i,j+d]; arr[i,j] op2= c */
-} PyJitCountedLoopKind;
+#define PYJIT_LOOP_MAX_STMTS 4u
+#define PYJIT_LOOP_MAX_INV_LOCALS 4u
 
 typedef struct {
     int8_t iv_coeff;       /* 0 or 1 */
@@ -206,19 +207,43 @@ typedef struct {
     Py_ssize_t offset;     /* constant offset (e.g. -1 in j - 1) */
 } PyJitAffineIndex;
 
+typedef enum {
+    PYJIT_LOOP_EXPR_SUBSCR = 1, /* container[idx...] */
+    PYJIT_LOOP_EXPR_CALL1  = 2, /* callable(container[idx...]) */
+    PYJIT_LOOP_EXPR_CONST  = 3, /* constant Python object */
+} PyJitLoopExprKind;
+
 typedef struct {
-    PyJitCountedLoopKind kind;
-    int16_t iv_local;
-    int16_t acc_local;
-    int16_t arr_local;
+    PyJitLoopExprKind kind;
+    int16_t container_local;
     uint8_t ndim;
     PyJitAffineIndex idx[PYJIT_LOOP_MAX_DIMS];
-    PyJitAffineIndex src_idx[PYJIT_LOOP_MAX_DIMS];
-    int reduce_op;
-    int second_op;
-    PyObject *callable;    /* owned by plan, borrowed during execution */
-    double const_val;
-    uint8_t has_const;
+    PyObject *callable;    /* owned by Host plan, borrowed during prepare/run */
+    PyObject *const_obj;   /* owned by Host plan, borrowed during prepare/run */
+} PyJitLoopExpr;
+
+typedef enum {
+    PYJIT_LOOP_STMT_LOCAL_UPDATE  = 1, /* local = op(local, rhs) */
+    PYJIT_LOOP_STMT_SUBSCR_UPDATE = 2, /* container[idx] = op(container[idx], rhs) */
+} PyJitLoopStmtKind;
+
+typedef struct {
+    PyJitLoopStmtKind kind;
+    int binary_op;         /* Python NB_* opcode */
+    int16_t target_local;
+    uint8_t target_ndim;
+    PyJitAffineIndex target_idx[PYJIT_LOOP_MAX_DIMS];
+    PyJitLoopExpr rhs;
+} PyJitLoopStmt;
+
+typedef struct {
+    int16_t iv_local;
+    int16_t container_local;
+    int16_t acc_local;
+    uint8_t stmt_count;
+    PyJitLoopStmt stmts[PYJIT_LOOP_MAX_STMTS];
+    uint8_t inv_local_count;
+    int16_t inv_locals[PYJIT_LOOP_MAX_INV_LOCALS];
 } PyJitLoopDesc;
 
 typedef struct {
@@ -226,9 +251,9 @@ typedef struct {
     Py_ssize_t start;
     Py_ssize_t step;
     Py_ssize_t len;
-    PyObject *arr;
+    PyObject *container;
     PyObject *acc_in;
-    Py_ssize_t inv_locals[PYJIT_LOOP_MAX_DIMS];
+    Py_ssize_t inv_values[PYJIT_LOOP_MAX_INV_LOCALS];
     PyObject **acc_out;
     Py_ssize_t *completed;
 } PyJitLoopExecArgs;
@@ -246,19 +271,6 @@ typedef struct {
     uint8_t store_subscr_follows;
     uint16_t loop_invariant_input_mask;
 } PyJitRegionContext;
-
-/* Minimal Provider->Host safety boundary contract (ABI v5). */
-typedef struct {
-    uint32_t struct_size;
-    uint8_t reads_arg_mask;
-    uint8_t writes_arg_mask;
-    uint8_t may_call_host;
-    uint8_t may_release_gil;
-    uint8_t may_raise;
-    uint8_t fresh_output;
-    uint8_t rollback_mode;
-    PyTypeObject *exact_result_type;
-} PyJitEffectContract;
 
 /* Provider-private assumption.  CPython treats kind/key/payload as opaque,
  * uses dependency identities to place the guard, validates intervening
@@ -366,10 +378,16 @@ typedef struct {
                                     Py_ssize_t input_count,
                                     const PyJitStoreTarget *target,
                                     PyJitResult *guard_status);
-    /* Optional, size-gated v5 counted-loop lifting tail. Executes up to
-     * args->len iterations natively and reports exact *args->completed count
-     * so Host can resume from the exact next iteration on MISS/FPE. */
-    PyJitResult (*run_counted_loop)(const PyJitLoopExecArgs *args);
+    /* Optional, size-gated v5 counted-loop lifting tail. Host routes by
+     * callable or container type, asks the Provider to validate/lower the
+     * generic loop skeleton once, and invokes run_counted_loop with exact
+     * *args->completed reporting for rollback on MISS/FPE. */
+    PyJitResult (*prepare_counted_loop)(const PyJitLoopDesc *desc,
+                                        PyObject *container,
+                                        PyJitLoopPlan **plan);
+    PyJitResult (*run_counted_loop)(PyJitLoopPlan *plan,
+                                    const PyJitLoopExecArgs *args);
+    void (*destroy_loop_plan)(PyJitLoopPlan *plan);
 } PyJitProviderSpec;
 
 PyAPI_FUNC(int) PyJit_RegisterProvider(const PyJitProviderSpec *spec);
@@ -411,8 +429,6 @@ PyAPI_FUNC(uint64_t) PyJit_RegionGetStructuralFingerprint(
     const PyJitRegionView *region);
 PyAPI_FUNC(int) PyJit_RegionGetContext(
     const PyJitRegionView *region, PyJitRegionContext *out);
-PyAPI_FUNC(int) PyJit_NodeGetEffectContract(
-    const PyJitNodeRef *node, PyJitEffectContract *out);
 
 #endif /* !Py_LIMITED_API */
 

@@ -679,7 +679,12 @@ _PyCrossJit_ExecutorPlansTraverse(_PyExecutorObject *executor,
         for (uint8_t input = 0; input < plan->input_count; input++) {
             Py_VISIT(plan->input_constants[input]);
         }
-        Py_VISIT(plan->loop_desc.callable);
+        if (plan->is_counted_loop) {
+            for (uint8_t s = 0; s < plan->loop_desc.stmt_count; s++) {
+                Py_VISIT(plan->loop_desc.stmts[s].rhs.callable);
+                Py_VISIT(plan->loop_desc.stmts[s].rhs.const_obj);
+            }
+        }
     }
     return 0;
 }
@@ -707,12 +712,22 @@ _PyCrossJit_ExecutorPlansClear(_PyExecutorObject *executor)
             plan->provider->destroy_exec_plan != NULL) {
             plan->provider->destroy_exec_plan(plan->exec_plan);
         }
+        if (plan->loop_plan != NULL && plan->provider != NULL &&
+            PROVIDER_HAS(plan->provider, destroy_loop_plan) &&
+            plan->provider->destroy_loop_plan != NULL) {
+            plan->provider->destroy_loop_plan(plan->loop_plan);
+        }
         for (uint8_t input = 0; input < plan->input_count; input++) {
             Py_CLEAR(plan->input_constants[input]);
         }
         for (uint8_t j=0;j<plan->call_guard_count;j++) { Py_CLEAR(plan->call_guard_objects[j]); }
         plan->call_guard_count=0;
-        Py_CLEAR(plan->loop_desc.callable);
+        if (plan->is_counted_loop) {
+            for (uint8_t s = 0; s < plan->loop_desc.stmt_count; s++) {
+                Py_CLEAR(plan->loop_desc.stmts[s].rhs.callable);
+                Py_CLEAR(plan->loop_desc.stmts[s].rhs.const_obj);
+            }
+        }
     }
     PyMem_Free(plans);
 }
@@ -988,6 +1003,41 @@ _PyCrossJit_ExecutorRunStoreRegion(_PyExecutorObject *executor, uint32_t plan_in
     return provider_protocol_error("CrossJIT store region plan returned an invalid status");
 }
 
+static const PyJitProviderSpec *
+crossjit_route_loop_provider(PyInterpreterState *interp,
+                             const PyJitLoopDesc *desc,
+                             PyObject *container)
+{
+    for (uint8_t s = 0; s < desc->stmt_count; s++) {
+        if (desc->stmts[s].rhs.kind == PYJIT_LOOP_EXPR_CALL1 &&
+            desc->stmts[s].rhs.callable != NULL) {
+            const PyJitProviderSpec *p =
+                _PyCrossJit_LookupCallableProvider(interp, desc->stmts[s].rhs.callable);
+            if (p != NULL && PROVIDER_HAS(p, destroy_loop_plan) &&
+                p->prepare_counted_loop != NULL && p->run_counted_loop != NULL &&
+                p->destroy_loop_plan != NULL) {
+                return p;
+            }
+            return NULL;
+        }
+    }
+    if (container == NULL) {
+        return NULL;
+    }
+    PyTypeObject *ctype = Py_TYPE(container);
+    static const int probe_ops[] = { NB_ADD, NB_SUBTRACT, NB_MULTIPLY, NB_TRUE_DIVIDE };
+    for (size_t i = 0; i < Py_ARRAY_LENGTH(probe_ops); i++) {
+        PyJitProviderKey key = { PYJIT_KEY_BINARY, probe_ops[i], ctype, ctype, NULL };
+        const PyJitProviderSpec *p = lookup(interp, &key);
+        if (p != NULL && PROVIDER_HAS(p, destroy_loop_plan) &&
+            p->prepare_counted_loop != NULL && p->run_counted_loop != NULL &&
+            p->destroy_loop_plan != NULL) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
 PyJitResult
 _PyCrossJit_ExecutorRunLoopRegion(_PyExecutorObject *executor, uint32_t plan_index,
                                   _PyInterpreterFrame *frame, PyObject *range_iter_obj)
@@ -997,10 +1047,7 @@ _PyCrossJit_ExecutorRunLoopRegion(_PyExecutorObject *executor, uint32_t plan_ind
         return PYJIT_RESULT_MISS;
     }
     CrossJitExecutorPlan *plan = &executor->crossjit_plans[plan_index];
-    if (!plan->is_counted_loop || plan->adaptive_deactivated ||
-        plan->provider == NULL ||
-        !PROVIDER_HAS(plan->provider, run_counted_loop) ||
-        plan->provider->run_counted_loop == NULL) {
+    if (!plan->is_counted_loop || plan->adaptive_deactivated) {
         return PYJIT_RESULT_MISS;
     }
     _PyRangeIterObject *r = (_PyRangeIterObject *)range_iter_obj;
@@ -1008,36 +1055,60 @@ _PyCrossJit_ExecutorRunLoopRegion(_PyExecutorObject *executor, uint32_t plan_ind
         return PYJIT_RESULT_HIT;
     }
     const PyJitLoopDesc *desc = &plan->loop_desc;
-    _PyStackRef arr_ref = frame->localsplus[desc->arr_local];
-    if (PyStackRef_IsNull(arr_ref)) {
+    _PyStackRef cont_ref = frame->localsplus[desc->container_local];
+    if (PyStackRef_IsNull(cont_ref)) {
         return PYJIT_RESULT_MISS;
     }
+    PyObject *container = PyStackRef_AsPyObjectBorrow(cont_ref);
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+
+    /* Lazily route to the matching Provider by callable or container type and
+     * lower the domain-agnostic loop skeleton once. */
+    if (!plan->loop_plan_prepared) {
+        plan->loop_plan_prepared = 1;
+        const PyJitProviderSpec *provider =
+            crossjit_route_loop_provider(interp, desc, container);
+        if (provider != NULL) {
+            PyJitLoopPlan *lp = NULL;
+            PyJitResult pr = provider->prepare_counted_loop(desc, container, &lp);
+            if (pr == PYJIT_RESULT_ERROR) {
+                return PYJIT_RESULT_ERROR;
+            }
+            if (pr == PYJIT_RESULT_HIT && lp != NULL) {
+                plan->provider = provider;
+                plan->loop_plan = lp;
+            }
+        }
+    }
+    if (plan->provider == NULL || plan->loop_plan == NULL) {
+        plan->adaptive_deactivated = 1;
+        return PYJIT_RESULT_MISS;
+    }
+
     PyObject *acc_in = NULL;
-    if (desc->kind == PYJIT_LOOP_KIND_REDUCE_UNARY) {
+    if (desc->acc_local >= 0) {
         _PyStackRef acc_ref = frame->localsplus[desc->acc_local];
         if (PyStackRef_IsNull(acc_ref)) {
             return PYJIT_RESULT_MISS;
         }
         acc_in = PyStackRef_AsPyObjectBorrow(acc_ref);
     }
-    Py_ssize_t inv_locals[PYJIT_LOOP_MAX_DIMS] = {0};
-    for (uint8_t d = 0; d < desc->ndim; d++) {
-        if (desc->idx[d].local >= 0) {
-            _PyStackRef lref = frame->localsplus[desc->idx[d].local];
-            if (PyStackRef_IsNull(lref)) {
-                return PYJIT_RESULT_MISS;
-            }
-            PyObject *lobj = PyStackRef_AsPyObjectBorrow(lref);
-            if (!PyLong_CheckExact(lobj)) {
-                return PYJIT_RESULT_MISS;
-            }
-            Py_ssize_t lv = PyLong_AsSsize_t(lobj);
-            if (lv == -1 && PyErr_Occurred()) {
-                PyErr_Clear();
-                return PYJIT_RESULT_MISS;
-            }
-            inv_locals[d] = lv;
+    Py_ssize_t inv_values[PYJIT_LOOP_MAX_INV_LOCALS] = {0};
+    for (uint8_t k = 0; k < desc->inv_local_count; k++) {
+        _PyStackRef lref = frame->localsplus[desc->inv_locals[k]];
+        if (PyStackRef_IsNull(lref)) {
+            return PYJIT_RESULT_MISS;
         }
+        PyObject *lobj = PyStackRef_AsPyObjectBorrow(lref);
+        if (!PyLong_CheckExact(lobj)) {
+            return PYJIT_RESULT_MISS;
+        }
+        Py_ssize_t lv = PyLong_AsSsize_t(lobj);
+        if (lv == -1 && PyErr_Occurred()) {
+            PyErr_Clear();
+            return PYJIT_RESULT_MISS;
+        }
+        inv_values[k] = lv;
     }
     PyObject *acc_out = NULL;
     Py_ssize_t completed = 0;
@@ -1046,13 +1117,13 @@ _PyCrossJit_ExecutorRunLoopRegion(_PyExecutorObject *executor, uint32_t plan_ind
         .start = r->start,
         .step = r->step,
         .len = r->len,
-        .arr = PyStackRef_AsPyObjectBorrow(arr_ref),
+        .container = container,
         .acc_in = acc_in,
         .acc_out = &acc_out,
         .completed = &completed,
     };
-    memcpy(args.inv_locals, inv_locals, sizeof(inv_locals));
-    PyJitResult status = plan->provider->run_counted_loop(&args);
+    memcpy(args.inv_values, inv_values, sizeof(inv_values));
+    PyJitResult status = plan->provider->run_counted_loop(plan->loop_plan, &args);
     if (status == PYJIT_RESULT_ERROR) {
         Py_XDECREF(acc_out);
         return PYJIT_RESULT_ERROR;
@@ -1067,7 +1138,7 @@ _PyCrossJit_ExecutorRunLoopRegion(_PyExecutorObject *executor, uint32_t plan_ind
         _PyStackRef old_iv = frame->localsplus[desc->iv_local];
         frame->localsplus[desc->iv_local] = PyStackRef_FromPyObjectSteal(iv_obj);
         PyStackRef_XCLOSE(old_iv);
-        if (desc->kind == PYJIT_LOOP_KIND_REDUCE_UNARY && acc_out != NULL) {
+        if (desc->acc_local >= 0 && acc_out != NULL) {
             _PyStackRef old_acc = frame->localsplus[desc->acc_local];
             frame->localsplus[desc->acc_local] = PyStackRef_FromPyObjectSteal(acc_out);
             PyStackRef_XCLOSE(old_acc);
@@ -1077,7 +1148,6 @@ _PyCrossJit_ExecutorRunLoopRegion(_PyExecutorObject *executor, uint32_t plan_ind
         r->len -= (long)completed;
     }
     Py_XDECREF(acc_out);
-    PyInterpreterState *interp = _PyInterpreterState_GET();
     if (status == PYJIT_RESULT_HIT) {
         interp->crossjit_stats.exec_hits++;
         interp->crossjit_stats.loop_lifted_exec_hits++;
@@ -2137,12 +2207,22 @@ crossjit_destroy_unpublished_plan(CrossJitExecutorPlan *plan)
         plan->provider->destroy_exec_plan != NULL) {
         plan->provider->destroy_exec_plan(plan->exec_plan);
     }
+    if (plan->provider != NULL && plan->loop_plan != NULL &&
+        PROVIDER_HAS(plan->provider, destroy_loop_plan) &&
+        plan->provider->destroy_loop_plan != NULL) {
+        plan->provider->destroy_loop_plan(plan->loop_plan);
+    }
     for (uint8_t input = 0; input < plan->input_count; input++) {
         Py_CLEAR(plan->input_constants[input]);
     }
     for (uint8_t j=0;j<plan->call_guard_count;j++) { Py_CLEAR(plan->call_guard_objects[j]); }
     plan->call_guard_count=0;
-    Py_CLEAR(plan->loop_desc.callable);
+    if (plan->is_counted_loop) {
+        for (uint8_t s = 0; s < plan->loop_desc.stmt_count; s++) {
+            Py_CLEAR(plan->loop_desc.stmts[s].rhs.callable);
+            Py_CLEAR(plan->loop_desc.stmts[s].rhs.const_obj);
+        }
+    }
     memset(plan, 0, sizeof(*plan));
 }
 
@@ -2525,6 +2605,164 @@ crossjit_const_to_dim(PyObject *obj, CrossJitStoreDimPlan *out)
     return crossjit_const_to_int_expr(obj, 0, &out->index);
 }
 
+/* Unified UOp decoder, stack-movement, and affine integer expression helpers
+ * shared across region rewrite, trailing store matching, and counted-loop
+ * skeleton extraction. */
+static int
+crossjit_is_ignorable_uop(const _PyUOpInstruction *inst, int allow_loop_guards)
+{
+    uint16_t op = crossjit_base_opcode(inst);
+    if (op == _NOP || op == _SET_IP || op == _CHECK_VALIDITY ||
+        op == _SPILL_OR_RELOAD || op == _TIER2_RESUME_CHECK ||
+        crossjit_is_record(inst) ||
+        crossjit_exact_type_guard(op, &(int){0}) != NULL) {
+        return 1;
+    }
+    if (allow_loop_guards &&
+        (op == _CHECK_PERIODIC || op == _CHECK_PERIODIC_IF_NOT_YIELD_FROM ||
+         op == _GUARD_GLOBALS_VERSION ||
+         op == _GUARD_TOS_OVERFLOWED || op == _GUARD_NOS_OVERFLOWED ||
+         crossjit_is_call_guard(op))) {
+        return 1;
+    }
+    return 0;
+}
+
+static int
+crossjit_decode_load_local(const _PyUOpInstruction *inst, int allow_fast_check)
+{
+    int loc = crossjit_safe_load_local(inst);
+    if (loc < 0 && allow_fast_check &&
+        crossjit_base_opcode(inst) == _LOAD_FAST_CHECK) {
+        loc = inst->oparg;
+    }
+    return loc;
+}
+
+static PyObject *
+crossjit_decode_load_const(PyInterpreterState *interp,
+                           const _PyUOpInstruction *inst)
+{
+    uint16_t op = crossjit_base_opcode(inst);
+    if (op == _LOAD_COMMON_CONSTANT) {
+        return inst->oparg < NUM_COMMON_CONSTANTS ?
+            interp->common_consts[inst->oparg] : NULL;
+    }
+    if (op == _LOAD_SMALL_INT ||
+        (op >= _LOAD_SMALL_INT_0 && op <= _LOAD_SMALL_INT_3) ||
+        op == _LOAD_CONST_INLINE || op == _LOAD_CONST_INLINE_BORROW) {
+        return crossjit_safe_load_constant(inst);
+    }
+    return NULL;
+}
+
+static int
+crossjit_is_int_add_sub(uint16_t op, int *is_sub)
+{
+    if (op == _BINARY_OP_ADD_INT || op == _BINARY_OP_ADD_INT_INPLACE ||
+        op == _BINARY_OP_ADD_INT_INPLACE_RIGHT) {
+        *is_sub = 0;
+        return 1;
+    }
+    if (op == _BINARY_OP_SUBTRACT_INT || op == _BINARY_OP_SUBTRACT_INT_INPLACE ||
+        op == _BINARY_OP_SUBTRACT_INT_INPLACE_RIGHT) {
+        *is_sub = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int
+crossjit_fold_int_expr(CrossJitIntExpr le, CrossJitIntExpr re, int is_sub,
+                       CrossJitIntExpr *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (le.kind == CROSSJIT_INT_CONST && re.kind == CROSSJIT_INT_CONST) {
+        out->kind = CROSSJIT_INT_CONST;
+        out->offset = is_sub ? (le.offset - re.offset) : (le.offset + re.offset);
+        return 1;
+    }
+    if ((le.kind == CROSSJIT_INT_LOCAL || le.kind == CROSSJIT_INT_LOCAL_PLUS_CONST) &&
+        re.kind == CROSSJIT_INT_CONST) {
+        out->kind = CROSSJIT_INT_LOCAL_PLUS_CONST;
+        out->local = le.local;
+        out->offset = is_sub ? (le.offset - re.offset) : (le.offset + re.offset);
+        return 1;
+    }
+    if (!is_sub && le.kind == CROSSJIT_INT_CONST &&
+        (re.kind == CROSSJIT_INT_LOCAL || re.kind == CROSSJIT_INT_LOCAL_PLUS_CONST)) {
+        out->kind = CROSSJIT_INT_LOCAL_PLUS_CONST;
+        out->local = re.local;
+        out->offset = le.offset + re.offset;
+        return 1;
+    }
+    return 0;
+}
+
+/* Applies _COPY / _SWAP / _RROT_3 / cleanup pops to a generic shadow stack.
+ * Returns 1 if handled, 0 if not a stack-movement op, -1 on bounds error. */
+static int
+crossjit_stack_apply_movement(void *stack_buf, size_t elem_size,
+                              int *depth, int capacity,
+                              const _PyUOpInstruction *inst,
+                              int handle_pops)
+{
+    char *s = (char *)stack_buf;
+    uint16_t op = crossjit_base_opcode(inst);
+    if (op == _COPY) {
+        int arg = inst->oparg;
+        if (arg < 1 || *depth < arg || *depth >= capacity) {
+            return -1;
+        }
+        memcpy(s + (size_t)(*depth) * elem_size,
+               s + (size_t)(*depth - arg) * elem_size, elem_size);
+        (*depth)++;
+        return 1;
+    }
+    if (op == _SWAP) {
+        int arg = inst->oparg;
+        if (arg < 2 || *depth < arg || elem_size > 256) {
+            return -1;
+        }
+        char tmp[256];
+        memcpy(tmp, s + (size_t)(*depth - 1) * elem_size, elem_size);
+        memcpy(s + (size_t)(*depth - 1) * elem_size,
+               s + (size_t)(*depth - arg) * elem_size, elem_size);
+        memcpy(s + (size_t)(*depth - arg) * elem_size, tmp, elem_size);
+        return 1;
+    }
+    if (op == _RROT_3) {
+        if (*depth < 3 || elem_size > 256) {
+            return -1;
+        }
+        char tmp[256];
+        memcpy(tmp, s + (size_t)(*depth - 1) * elem_size, elem_size);
+        memcpy(s + (size_t)(*depth - 1) * elem_size,
+               s + (size_t)(*depth - 2) * elem_size, elem_size);
+        memcpy(s + (size_t)(*depth - 2) * elem_size,
+               s + (size_t)(*depth - 3) * elem_size, elem_size);
+        memcpy(s + (size_t)(*depth - 3) * elem_size, tmp, elem_size);
+        return 1;
+    }
+    if (handle_pops) {
+        if (crossjit_is_cleanup(inst)) {
+            if (*depth < 1) {
+                return -1;
+            }
+            (*depth)--;
+            return 1;
+        }
+        if (op == _POP_TOP_OPARG) {
+            if (*depth < (int)inst->oparg) {
+                return -1;
+            }
+            *depth -= (int)inst->oparg;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int
 crossjit_match_trailing_store(
     const _PyUOpInstruction *buffer, int length, int after_last,
@@ -2540,16 +2778,10 @@ crossjit_match_trailing_store(
     PyInterpreterState *interp = _PyInterpreterState_GET();
     for (int i = after_last; i < limit; i++) {
         uint16_t op = crossjit_base_opcode(&buffer[i]);
-        if (op == _NOP || op == _SET_IP || op == _CHECK_VALIDITY ||
-            op == _SPILL_OR_RELOAD || op == _TIER2_RESUME_CHECK ||
-            crossjit_is_record(&buffer[i]) ||
-            crossjit_exact_type_guard(op, &(int){0}) != NULL) {
+        if (crossjit_is_ignorable_uop(&buffer[i], 0)) {
             continue;
         }
-        int loc = crossjit_safe_load_local(&buffer[i]);
-        if (loc < 0 && op == _LOAD_FAST_CHECK) {
-            loc = buffer[i].oparg;
-        }
+        int loc = crossjit_decode_load_local(&buffer[i], 1);
         if (loc >= 0) {
             if (loc >= INT16_MAX || sdepth >= 32) {
                 return 0;
@@ -2566,24 +2798,9 @@ crossjit_match_trailing_store(
             sstack[sdepth++] = sym;
             continue;
         }
-        if (op == _LOAD_SMALL_INT ||
-            (op >= _LOAD_SMALL_INT_0 && op <= _LOAD_SMALL_INT_3) ||
-            op == _LOAD_CONST_INLINE || op == _LOAD_CONST_INLINE_BORROW ||
-            op == _LOAD_COMMON_CONSTANT) {
+        PyObject *cobj = crossjit_decode_load_const(interp, &buffer[i]);
+        if (cobj != NULL) {
             if (sdepth >= 32) {
-                return 0;
-            }
-            PyObject *cobj = NULL;
-            if (op == _LOAD_COMMON_CONSTANT) {
-                if (buffer[i].oparg >= NUM_COMMON_CONSTANTS) {
-                    return 0;
-                }
-                cobj = interp->common_consts[buffer[i].oparg];
-            }
-            else {
-                cobj = crossjit_safe_load_constant(&buffer[i]);
-            }
-            if (cobj == NULL) {
                 return 0;
             }
             CrossJitStoreSym sym;
@@ -2623,44 +2840,22 @@ crossjit_match_trailing_store(
             sstack[sdepth++] = sym;
             continue;
         }
-        if (op == _BINARY_OP_ADD_INT || op == _BINARY_OP_SUBTRACT_INT ||
-            op == _BINARY_OP_ADD_INT_INPLACE || op == _BINARY_OP_SUBTRACT_INT_INPLACE ||
-            op == _BINARY_OP_ADD_INT_INPLACE_RIGHT || op == _BINARY_OP_SUBTRACT_INT_INPLACE_RIGHT) {
+        int is_sub = 0;
+        if (crossjit_is_int_add_sub(op, &is_sub)) {
             if (sdepth < 2 || sdepth + 1 >= 32) {
                 return 0;
             }
-            CrossJitIntExpr le, re;
+            CrossJitIntExpr le, re, fe;
             if (!crossjit_sym_to_int_expr(&sstack[sdepth - 2], 0, &le) ||
-                !crossjit_sym_to_int_expr(&sstack[sdepth - 1], 0, &re)) {
+                !crossjit_sym_to_int_expr(&sstack[sdepth - 1], 0, &re) ||
+                !crossjit_fold_int_expr(le, re, is_sub, &fe)) {
                 return 0;
             }
-            int is_sub = (op == _BINARY_OP_SUBTRACT_INT ||
-                          op == _BINARY_OP_SUBTRACT_INT_INPLACE ||
-                          op == _BINARY_OP_SUBTRACT_INT_INPLACE_RIGHT);
-            CrossJitStoreSym res;
+            CrossJitStoreSym res, dummy;
             memset(&res, 0, sizeof(res));
-            res.kind = CJ_ST_INT_EXPR;
-            if (le.kind == CROSSJIT_INT_CONST && re.kind == CROSSJIT_INT_CONST) {
-                res.iexpr.kind = CROSSJIT_INT_CONST;
-                res.iexpr.offset = is_sub ? (le.offset - re.offset) : (le.offset + re.offset);
-            }
-            else if ((le.kind == CROSSJIT_INT_LOCAL || le.kind == CROSSJIT_INT_LOCAL_PLUS_CONST) &&
-                     re.kind == CROSSJIT_INT_CONST) {
-                res.iexpr.kind = CROSSJIT_INT_LOCAL_PLUS_CONST;
-                res.iexpr.local = le.local;
-                res.iexpr.offset = is_sub ? (le.offset - re.offset) : (le.offset + re.offset);
-            }
-            else if (!is_sub && le.kind == CROSSJIT_INT_CONST &&
-                     (re.kind == CROSSJIT_INT_LOCAL || re.kind == CROSSJIT_INT_LOCAL_PLUS_CONST)) {
-                res.iexpr.kind = CROSSJIT_INT_LOCAL_PLUS_CONST;
-                res.iexpr.local = re.local;
-                res.iexpr.offset = le.offset + re.offset;
-            }
-            else {
-                return 0;
-            }
-            CrossJitStoreSym dummy;
             memset(&dummy, 0, sizeof(dummy));
+            res.kind = CJ_ST_INT_EXPR;
+            res.iexpr = fe;
             dummy.kind = CJ_ST_DUMMY;
             /* (left, right -- res, l, r) */
             sstack[sdepth - 2] = res;
@@ -2668,18 +2863,12 @@ crossjit_match_trailing_store(
             sstack[sdepth++] = dummy;
             continue;
         }
-        if (crossjit_is_cleanup(&buffer[i])) {
-            if (sdepth < 1) {
-                return 0;
-            }
-            sdepth--;
-            continue;
+        int mv = crossjit_stack_apply_movement(
+            sstack, sizeof(sstack[0]), &sdepth, 32, &buffer[i], 1);
+        if (mv < 0) {
+            return 0;
         }
-        if (op == _POP_TOP_OPARG) {
-            if (sdepth < (int)buffer[i].oparg) {
-                return 0;
-            }
-            sdepth -= (int)buffer[i].oparg;
+        if (mv > 0) {
             continue;
         }
         if (op == _BUILD_SLICE) {
@@ -2972,31 +3161,13 @@ crossjit_rewrite_region(CrossJitAnalysisState *state, CrossJitRegion *region,
             /* The original guard observes, but never replaces, the value. */
             continue;
         }
-        if (opcode == _COPY) {
-            if (buffer[i].oparg < 1 || depth < buffer[i].oparg) {
-                return crossjit_reject("invalid stack copy depth");
-            }
-            stack[depth] = stack[depth - buffer[i].oparg];
-            depth++;
-            continue;
+        int mv = crossjit_stack_apply_movement(
+            stack, sizeof(stack[0]), &depth, (int)Py_ARRAY_LENGTH(stack),
+            &buffer[i], 0);
+        if (mv < 0) {
+            return crossjit_reject("invalid stack movement depth");
         }
-        if (opcode == _SWAP) {
-            if (buffer[i].oparg < 2 || depth < buffer[i].oparg) {
-                return crossjit_reject("invalid stack swap depth");
-            }
-            int temporary = stack[depth - 1];
-            stack[depth - 1] = stack[depth - buffer[i].oparg];
-            stack[depth - buffer[i].oparg] = temporary;
-            continue;
-        }
-        if (opcode == _RROT_3) {
-            if (depth < 3) {
-                return crossjit_reject("invalid stack rotation depth");
-            }
-            int temporary = stack[depth - 1];
-            stack[depth - 1] = stack[depth - 2];
-            stack[depth - 2] = stack[depth - 3];
-            stack[depth - 3] = temporary;
+        if (mv > 0) {
             continue;
         }
         if (i > first_exec) {
@@ -3453,95 +3624,104 @@ simulated_local_load:;
     return 1;
 }
 
-/* Finds a registered Provider that supports counted-loop lifting. */
-static const PyJitProviderSpec *
-crossjit_find_loop_provider(void)
-{
-    PyInterpreterState *interp = _PyInterpreterState_GET();
-    PyObject *registry = registry_get(interp, 0);
-    if (registry == NULL) {
-        return NULL;
-    }
-    Py_ssize_t pos = 0;
-    PyObject *key = NULL;
-    PyObject *val = NULL;
-    while (PyDict_Next(registry, &pos, &key, &val)) {
-        const PyJitProviderSpec *spec =
-            (const PyJitProviderSpec *)PyCapsule_GetPointer(val, CROSSJIT_CAPSULE);
-        if (spec != NULL &&
-            PROVIDER_HAS(spec, run_counted_loop) &&
-            spec->run_counted_loop != NULL) {
-            return spec;
-        }
-    }
-    return NULL;
-}
-
 typedef enum {
     CJ_LS_NONE = 0,
     CJ_LS_LOCAL = 1,
-    CJ_LS_AFFINE = 2,
+    CJ_LS_INT_EXPR = 2,
     CJ_LS_TUPLE = 3,
     CJ_LS_SUBSCR = 4,
-    CJ_LS_CALLABLE = 5,
+    CJ_LS_CONST = 5,
     CJ_LS_NULL = 6,
     CJ_LS_CALL_RES = 7,
-    CJ_LS_FLOAT_CONST = 8,
-    CJ_LS_BINOP = 9,
-    CJ_LS_DUMMY = 10,
+    CJ_LS_BINOP = 8,
+    CJ_LS_DUMMY = 9,
 } CrossJitLoopSymKind;
 
 typedef struct {
     CrossJitLoopSymKind kind;
     int16_t local;
-    PyJitAffineIndex affine;
+    CrossJitIntExpr iexpr;
     uint8_t ndim;
     PyJitAffineIndex dims[PYJIT_LOOP_MAX_DIMS];
     int16_t arr_local;
-    PyObject *callable;
-    double float_val;
+    PyObject *const_obj;
     int binop;
-    /* For binop: lhs is subscr or local(acc), rhs is subscr, call_res, or float_const */
     int16_t lhs_local;
     uint8_t lhs_is_subscr;
-    uint8_t rhs_is_subscr;
-    uint8_t rhs_is_call;
-    uint8_t rhs_is_float;
-    PyJitAffineIndex rhs_dims[PYJIT_LOOP_MAX_DIMS];
+    PyJitLoopExpr rhs;
 } CrossJitLoopSym;
 
 static int
-crossjit_ls_to_affine(const CrossJitLoopSym *s, int16_t iv_local, PyJitAffineIndex *out)
+crossjit_ls_to_int_expr(const CrossJitLoopSym *s, CrossJitIntExpr *out)
 {
     if (s->kind == CJ_LS_LOCAL) {
-        if (s->local == iv_local) {
-            out->iv_coeff = 1;
-            out->local = -1;
-            out->offset = 0;
-            return 1;
-        }
-        out->iv_coeff = 0;
+        out->kind = CROSSJIT_INT_LOCAL;
         out->local = s->local;
         out->offset = 0;
         return 1;
     }
-    if (s->kind == CJ_LS_AFFINE) {
-        *out = s->affine;
+    if (s->kind == CJ_LS_INT_EXPR) {
+        *out = s->iexpr;
         return 1;
     }
     return 0;
 }
 
-/* Attempts to lift an innermost Tier-2 counted range loop into a single
- * _EXT_LOOP_REGION_EXEC replacing _ITER_CHECK_RANGE in-place. */
+static int
+crossjit_ls_to_affine(const CrossJitLoopSym *s, int16_t iv_local,
+                      PyJitAffineIndex *out)
+{
+    CrossJitIntExpr ie;
+    if (!crossjit_ls_to_int_expr(s, &ie)) {
+        return 0;
+    }
+    if (ie.kind == CROSSJIT_INT_CONST) {
+        out->iv_coeff = 0;
+        out->local = -1;
+        out->offset = ie.offset;
+        return 1;
+    }
+    if (ie.local == iv_local) {
+        out->iv_coeff = 1;
+        out->local = -1;
+        out->offset = ie.offset;
+        return 1;
+    }
+    out->iv_coeff = 0;
+    out->local = ie.local;
+    out->offset = ie.offset;
+    return 1;
+}
+
+static int
+crossjit_loop_register_inv_local(PyJitLoopDesc *desc, int16_t local)
+{
+    if (local < 0) {
+        return 1;
+    }
+    for (uint8_t i = 0; i < desc->inv_local_count; i++) {
+        if (desc->inv_locals[i] == local) {
+            return 1;
+        }
+    }
+    if (desc->inv_local_count >= PYJIT_LOOP_MAX_INV_LOCALS) {
+        return 0;
+    }
+    desc->inv_locals[desc->inv_local_count++] = local;
+    return 1;
+}
+
+/* Attempts to lift an innermost Tier-2 counted range loop into a domain-agnostic
+ * _EXT_LOOP_REGION_EXEC replacing _ITER_CHECK_RANGE in-place. Provider routing
+ * and pattern lowering happen lazily via prepare_counted_loop. */
 int
 _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
 {
     if (buffer == NULL || length <= 0) {
         return 0;
     }
-    const PyJitProviderSpec *provider = crossjit_find_loop_provider();
-    if (provider == NULL) {
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+    if (registry_get(interp, 0) == NULL) {
         return 0;
     }
     /* Find innermost _ITER_CHECK_RANGE .. _JUMP_TO_TOP */
@@ -3567,16 +3747,13 @@ _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
     int iv_local = -1;
     int body_start = next_idx + 1;
     for (int i = next_idx + 1; i < jump_top_idx && i <= next_idx + 8; i++) {
-        uint16_t op = crossjit_base_opcode(&buffer[i]);
-        if (op == _NOP || op == _SET_IP || op == _CHECK_VALIDITY ||
-            op == _SPILL_OR_RELOAD || crossjit_is_record(&buffer[i])) {
+        if (crossjit_is_ignorable_uop(&buffer[i], 0)) {
             continue;
         }
         int loc = crossjit_local_store(&buffer[i]);
         if (loc >= 0) {
             iv_local = loc;
             body_start = i + 1;
-            /* Skip cleanup pop after _SWAP_FAST */
             if (body_start < jump_top_idx && crossjit_is_cleanup(&buffer[body_start])) {
                 body_start++;
             }
@@ -3588,28 +3765,18 @@ _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
         return 0;
     }
 
-    /* Symbolically simulate loop body [body_start .. jump_top_idx - 1]. */
+    /* Symbolically extract generic update statements from [body_start .. jump_top_idx - 1]. */
     CrossJitLoopSym lstack[32];
     int depth = 0;
     PyJitLoopDesc desc;
     memset(&desc, 0, sizeof(desc));
     desc.iv_local = (int16_t)iv_local;
+    desc.container_local = -1;
     desc.acc_local = -1;
-    desc.arr_local = -1;
-    int store_subscr_count = 0;
-    int local_store_count = 0;
-    PyInterpreterState *interp = _PyInterpreterState_GET();
 
     for (int i = body_start; i < jump_top_idx; i++) {
         uint16_t op = crossjit_base_opcode(&buffer[i]);
-        if (op == _NOP || op == _SET_IP || op == _CHECK_VALIDITY ||
-            op == _SPILL_OR_RELOAD || op == _TIER2_RESUME_CHECK ||
-            op == _CHECK_PERIODIC || op == _CHECK_PERIODIC_IF_NOT_YIELD_FROM ||
-            op == _GUARD_GLOBALS_VERSION ||
-            op == _GUARD_TOS_OVERFLOWED || op == _GUARD_NOS_OVERFLOWED ||
-            crossjit_is_record(&buffer[i]) ||
-            crossjit_is_call_guard(op) ||
-            crossjit_exact_type_guard(op, &(int){0}) != NULL) {
+        if (crossjit_is_ignorable_uop(&buffer[i], 1)) {
             continue;
         }
         if (op == _PUSH_NULL) {
@@ -3618,10 +3785,7 @@ _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
             lstack[depth++].kind = CJ_LS_NULL;
             continue;
         }
-        int loc = crossjit_safe_load_local(&buffer[i]);
-        if (loc < 0 && op == _LOAD_FAST_CHECK) {
-            loc = buffer[i].oparg;
-        }
+        int loc = crossjit_decode_load_local(&buffer[i], 1);
         if (loc >= 0) {
             if (depth >= 32 || loc >= INT16_MAX) return 0;
             memset(&lstack[depth], 0, sizeof(lstack[depth]));
@@ -3630,92 +3794,43 @@ _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
             depth++;
             continue;
         }
-        if (op == _LOAD_SMALL_INT ||
-            (op >= _LOAD_SMALL_INT_0 && op <= _LOAD_SMALL_INT_3) ||
-            op == _LOAD_CONST_INLINE || op == _LOAD_CONST_INLINE_BORROW ||
-            op == _LOAD_COMMON_CONSTANT) {
+        PyObject *cobj = crossjit_decode_load_const(interp, &buffer[i]);
+        if (cobj != NULL) {
             if (depth >= 32) return 0;
-            PyObject *cobj = (op == _LOAD_COMMON_CONSTANT) ?
-                (buffer[i].oparg < NUM_COMMON_CONSTANTS ?
-                 interp->common_consts[buffer[i].oparg] : NULL) :
-                crossjit_safe_load_constant(&buffer[i]);
-            if (cobj == NULL) return 0;
             memset(&lstack[depth], 0, sizeof(lstack[depth]));
             if (PyLong_CheckExact(cobj)) {
-                Py_ssize_t v = PyLong_AsSsize_t(cobj);
-                if (v == -1 && PyErr_Occurred()) { PyErr_Clear(); return 0; }
-                lstack[depth].kind = CJ_LS_AFFINE;
-                lstack[depth].affine.iv_coeff = 0;
-                lstack[depth].affine.local = -1;
-                lstack[depth].affine.offset = v;
-            }
-            else if (PyFloat_CheckExact(cobj)) {
-                lstack[depth].kind = CJ_LS_FLOAT_CONST;
-                lstack[depth].float_val = PyFloat_AS_DOUBLE(cobj);
-            }
-            else if (PyCallable_Check(cobj)) {
-                lstack[depth].kind = CJ_LS_CALLABLE;
-                lstack[depth].callable = cobj;
+                if (!crossjit_const_to_int_expr(cobj, 0, &lstack[depth].iexpr)) {
+                    return 0;
+                }
+                lstack[depth].kind = CJ_LS_INT_EXPR;
+                lstack[depth].const_obj = cobj;
             }
             else {
-                lstack[depth].kind = CJ_LS_DUMMY;
+                lstack[depth].kind = CJ_LS_CONST;
+                lstack[depth].const_obj = cobj;
             }
             depth++;
             continue;
         }
-        if (op == _COPY) {
-            int arg = buffer[i].oparg;
-            if (arg < 1 || depth < arg || depth >= 32) return 0;
-            lstack[depth] = lstack[depth - arg];
-            depth++;
-            continue;
-        }
-        if (op == _SWAP) {
-            int arg = buffer[i].oparg;
-            if (arg < 2 || depth < arg) return 0;
-            CrossJitLoopSym tmp = lstack[depth - 1];
-            lstack[depth - 1] = lstack[depth - arg];
-            lstack[depth - arg] = tmp;
-            continue;
-        }
-        if (op == _RROT_3) {
-            if (depth < 3) return 0;
-            CrossJitLoopSym tmp = lstack[depth - 1];
-            lstack[depth - 1] = lstack[depth - 2];
-            lstack[depth - 2] = lstack[depth - 3];
-            lstack[depth - 3] = tmp;
-            continue;
-        }
-        if (crossjit_is_cleanup(&buffer[i])) {
-            if (depth < 1) return 0;
-            depth--;
-            continue;
-        }
-        if (op == _POP_TOP_OPARG) {
-            if (depth < (int)buffer[i].oparg) return 0;
-            depth -= (int)buffer[i].oparg;
-            continue;
-        }
-        if (op == _BINARY_OP_ADD_INT || op == _BINARY_OP_SUBTRACT_INT ||
-            op == _BINARY_OP_ADD_INT_INPLACE || op == _BINARY_OP_SUBTRACT_INT_INPLACE ||
-            op == _BINARY_OP_ADD_INT_INPLACE_RIGHT || op == _BINARY_OP_SUBTRACT_INT_INPLACE_RIGHT) {
+        int mv = crossjit_stack_apply_movement(
+            lstack, sizeof(lstack[0]), &depth, 32, &buffer[i], 1);
+        if (mv < 0) return 0;
+        if (mv > 0) continue;
+
+        int is_sub = 0;
+        if (crossjit_is_int_add_sub(op, &is_sub)) {
             if (depth < 2 || depth + 1 >= 32) return 0;
-            PyJitAffineIndex la, ra;
-            if (!crossjit_ls_to_affine(&lstack[depth - 2], (int16_t)iv_local, &la) ||
-                !crossjit_ls_to_affine(&lstack[depth - 1], (int16_t)iv_local, &ra)) {
+            CrossJitIntExpr le, re, fe;
+            if (!crossjit_ls_to_int_expr(&lstack[depth - 2], &le) ||
+                !crossjit_ls_to_int_expr(&lstack[depth - 1], &re) ||
+                !crossjit_fold_int_expr(le, re, is_sub, &fe)) {
                 return 0;
             }
-            if (ra.iv_coeff != 0 || ra.local >= 0) return 0;
-            int is_sub = (op == _BINARY_OP_SUBTRACT_INT ||
-                          op == _BINARY_OP_SUBTRACT_INT_INPLACE ||
-                          op == _BINARY_OP_SUBTRACT_INT_INPLACE_RIGHT);
-            CrossJitLoopSym res;
+            CrossJitLoopSym res, dummy;
             memset(&res, 0, sizeof(res));
-            res.kind = CJ_LS_AFFINE;
-            res.affine = la;
-            res.affine.offset += is_sub ? -ra.offset : ra.offset;
-            CrossJitLoopSym dummy;
             memset(&dummy, 0, sizeof(dummy));
+            res.kind = CJ_LS_INT_EXPR;
+            res.iexpr = fe;
             dummy.kind = CJ_LS_DUMMY;
             lstack[depth - 2] = res;
             lstack[depth - 1] = dummy;
@@ -3744,8 +3859,9 @@ _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
             int bop = buffer[i].oparg;
             CrossJitLoopSym L = lstack[depth - 2];
             CrossJitLoopSym R = lstack[depth - 1];
-            CrossJitLoopSym res;
+            CrossJitLoopSym res, dummy;
             memset(&res, 0, sizeof(res));
+            memset(&dummy, 0, sizeof(dummy));
             if (bop == NB_SUBSCR) {
                 if (L.kind != CJ_LS_LOCAL) return 0;
                 res.kind = CJ_LS_SUBSCR;
@@ -3761,49 +3877,43 @@ _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
                     }
                 }
             }
-            else if (bop == NB_INPLACE_ADD || bop == NB_ADD ||
-                     bop == NB_INPLACE_TRUE_DIVIDE || bop == NB_TRUE_DIVIDE) {
+            else {
                 res.kind = CJ_LS_BINOP;
                 res.binop = bop;
-                if (L.kind == CJ_LS_LOCAL && (R.kind == CJ_LS_CALL_RES || R.kind == CJ_LS_SUBSCR)) {
+                if (L.kind == CJ_LS_LOCAL) {
                     res.lhs_local = L.local;
-                    res.arr_local = R.arr_local;
-                    res.ndim = R.ndim;
-                    memcpy(res.dims, R.dims, R.ndim * sizeof(R.dims[0]));
-                    if (R.kind == CJ_LS_CALL_RES) {
-                        res.rhs_is_call = 1;
-                        res.callable = R.callable;
-                    }
-                    else {
-                        res.rhs_is_subscr = 1;
-                    }
                 }
-                else if (L.kind == CJ_LS_SUBSCR && R.kind == CJ_LS_SUBSCR &&
-                         L.arr_local == R.arr_local && L.ndim == R.ndim) {
+                else if (L.kind == CJ_LS_SUBSCR) {
                     res.lhs_is_subscr = 1;
-                    res.rhs_is_subscr = 1;
                     res.arr_local = L.arr_local;
                     res.ndim = L.ndim;
                     memcpy(res.dims, L.dims, L.ndim * sizeof(L.dims[0]));
-                    memcpy(res.rhs_dims, R.dims, R.ndim * sizeof(R.dims[0]));
                 }
-                else if (L.kind == CJ_LS_SUBSCR && R.kind == CJ_LS_FLOAT_CONST) {
-                    res.lhs_is_subscr = 1;
-                    res.rhs_is_float = 1;
-                    res.arr_local = L.arr_local;
-                    res.ndim = L.ndim;
-                    memcpy(res.dims, L.dims, L.ndim * sizeof(L.dims[0]));
-                    res.float_val = R.float_val;
+                else {
+                    return 0;
+                }
+                if (R.kind == CJ_LS_SUBSCR) {
+                    res.rhs.kind = PYJIT_LOOP_EXPR_SUBSCR;
+                    res.rhs.container_local = R.arr_local;
+                    res.rhs.ndim = R.ndim;
+                    memcpy(res.rhs.idx, R.dims, R.ndim * sizeof(R.dims[0]));
+                }
+                else if (R.kind == CJ_LS_CALL_RES) {
+                    res.rhs.kind = PYJIT_LOOP_EXPR_CALL1;
+                    res.rhs.container_local = R.arr_local;
+                    res.rhs.ndim = R.ndim;
+                    memcpy(res.rhs.idx, R.dims, R.ndim * sizeof(R.dims[0]));
+                    res.rhs.callable = R.const_obj;
+                }
+                else if ((R.kind == CJ_LS_CONST || R.kind == CJ_LS_INT_EXPR) &&
+                         R.const_obj != NULL) {
+                    res.rhs.kind = PYJIT_LOOP_EXPR_CONST;
+                    res.rhs.const_obj = R.const_obj;
                 }
                 else {
                     return 0;
                 }
             }
-            else {
-                return 0;
-            }
-            CrossJitLoopSym dummy;
-            memset(&dummy, 0, sizeof(dummy));
             dummy.kind = CJ_LS_DUMMY;
             lstack[depth - 2] = res;
             lstack[depth - 1] = dummy;
@@ -3815,14 +3925,15 @@ _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
             CrossJitLoopSym cal = lstack[depth - 3];
             CrossJitLoopSym self = lstack[depth - 2];
             CrossJitLoopSym arg = lstack[depth - 1];
-            if (cal.kind != CJ_LS_CALLABLE || self.kind != CJ_LS_NULL ||
-                arg.kind != CJ_LS_SUBSCR) {
+            if (cal.kind != CJ_LS_CONST || cal.const_obj == NULL ||
+                !PyCallable_Check(cal.const_obj) ||
+                self.kind != CJ_LS_NULL || arg.kind != CJ_LS_SUBSCR) {
                 return 0;
             }
             CrossJitLoopSym res;
             memset(&res, 0, sizeof(res));
             res.kind = CJ_LS_CALL_RES;
-            res.callable = cal.callable;
+            res.const_obj = cal.const_obj;
             res.arr_local = arg.arr_local;
             res.ndim = arg.ndim;
             memcpy(res.dims, arg.dims, arg.ndim * sizeof(arg.dims[0]));
@@ -3831,7 +3942,7 @@ _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
             continue;
         }
         if (op == _STORE_SUBSCR) {
-            if (depth < 3) return 0;
+            if (depth < 3 || desc.stmt_count >= PYJIT_LOOP_MAX_STMTS) return 0;
             CrossJitLoopSym val = lstack[depth - 3];
             CrossJitLoopSym cont = lstack[depth - 2];
             CrossJitLoopSym sub = lstack[depth - 1];
@@ -3854,69 +3965,65 @@ _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
                 memcmp(sub_dims, val.dims, sub_ndim * sizeof(sub_dims[0])) != 0) {
                 return 0;
             }
-            if (store_subscr_count == 0 && val.rhs_is_subscr &&
-                val.binop == NB_INPLACE_ADD) {
-                desc.kind = PYJIT_LOOP_KIND_AFFINE_RECURRENCE;
-                desc.arr_local = val.arr_local;
-                desc.ndim = val.ndim;
-                memcpy(desc.idx, val.dims, val.ndim * sizeof(val.dims[0]));
-                memcpy(desc.src_idx, val.rhs_dims, val.ndim * sizeof(val.rhs_dims[0]));
-                desc.reduce_op = val.binop;
-                store_subscr_count = 1;
+            if (desc.container_local < 0) {
+                desc.container_local = cont.local;
             }
-            else if (store_subscr_count == 1 && val.rhs_is_float &&
-                     val.binop == NB_INPLACE_TRUE_DIVIDE &&
-                     val.arr_local == desc.arr_local && val.ndim == desc.ndim &&
-                     memcmp(val.dims, desc.idx, val.ndim * sizeof(val.dims[0])) == 0) {
-                desc.second_op = val.binop;
-                desc.const_val = val.float_val;
-                desc.has_const = 1;
-                store_subscr_count = 2;
-            }
-            else {
+            else if (desc.container_local != cont.local) {
                 return 0;
+            }
+            PyJitLoopStmt *st = &desc.stmts[desc.stmt_count++];
+            memset(st, 0, sizeof(*st));
+            st->kind = PYJIT_LOOP_STMT_SUBSCR_UPDATE;
+            st->binary_op = val.binop;
+            st->target_local = cont.local;
+            st->target_ndim = sub_ndim;
+            memcpy(st->target_idx, sub_dims, sub_ndim * sizeof(sub_dims[0]));
+            st->rhs = val.rhs;
+            for (uint8_t d = 0; d < sub_ndim; d++) {
+                if (!crossjit_loop_register_inv_local(&desc, sub_dims[d].local)) return 0;
+            }
+            if (st->rhs.kind == PYJIT_LOOP_EXPR_SUBSCR ||
+                st->rhs.kind == PYJIT_LOOP_EXPR_CALL1) {
+                for (uint8_t d = 0; d < st->rhs.ndim; d++) {
+                    if (!crossjit_loop_register_inv_local(&desc, st->rhs.idx[d].local)) return 0;
+                }
             }
             continue;
         }
         int st_loc = crossjit_local_store(&buffer[i]);
-        int is_swap_store = (st_loc >= 0);
         if (st_loc >= 0) {
-            if (depth < 1 || local_store_count > 0 || store_subscr_count > 0) return 0;
+            if (depth < 1 || desc.stmt_count >= PYJIT_LOOP_MAX_STMTS) return 0;
             CrossJitLoopSym val = lstack[depth - 1];
             if (val.kind != CJ_LS_BINOP || val.lhs_is_subscr ||
                 val.lhs_local != st_loc ||
-                (val.binop != NB_INPLACE_ADD && val.binop != NB_ADD)) {
+                (val.rhs.kind != PYJIT_LOOP_EXPR_SUBSCR &&
+                 val.rhs.kind != PYJIT_LOOP_EXPR_CALL1)) {
                 return 0;
             }
-            desc.kind = PYJIT_LOOP_KIND_REDUCE_UNARY;
+            if (desc.acc_local >= 0 && desc.acc_local != st_loc) return 0;
             desc.acc_local = (int16_t)st_loc;
-            desc.arr_local = val.arr_local;
-            desc.ndim = val.ndim;
-            memcpy(desc.idx, val.dims, val.ndim * sizeof(val.dims[0]));
-            desc.reduce_op = val.binop;
-            desc.callable = val.rhs_is_call ? val.callable : NULL;
-            local_store_count = 1;
-            if (is_swap_store) {
-                lstack[depth - 1].kind = CJ_LS_DUMMY;
+            if (desc.container_local < 0) {
+                desc.container_local = val.rhs.container_local;
             }
-            else {
-                depth--;
+            else if (desc.container_local != val.rhs.container_local) {
+                return 0;
             }
+            PyJitLoopStmt *st = &desc.stmts[desc.stmt_count++];
+            memset(st, 0, sizeof(*st));
+            st->kind = PYJIT_LOOP_STMT_LOCAL_UPDATE;
+            st->binary_op = val.binop;
+            st->target_local = (int16_t)st_loc;
+            st->rhs = val.rhs;
+            for (uint8_t d = 0; d < st->rhs.ndim; d++) {
+                if (!crossjit_loop_register_inv_local(&desc, st->rhs.idx[d].local)) return 0;
+            }
+            lstack[depth - 1].kind = CJ_LS_DUMMY;
             continue;
-        }
-        if (Py_GETENV("PYTHON_JIT_CROSSJIT_DEBUG") != NULL) {
-            fprintf(stderr, "CrossJIT loop lift stop at uop %d: %s (depth=%d)\n",
-                    i, op <= MAX_UOP_ID ? _PyOpcode_uop_name[op] : "<invalid>", depth);
         }
         return 0;
     }
 
-    if (depth != 0) {
-        return 0;
-    }
-    int matched = (desc.kind == PYJIT_LOOP_KIND_REDUCE_UNARY && local_store_count == 1) ||
-                  (desc.kind == PYJIT_LOOP_KIND_AFFINE_RECURRENCE && store_subscr_count == 2);
-    if (!matched) {
+    if (depth != 0 || desc.stmt_count == 0 || desc.container_local < 0) {
         return 0;
     }
 
@@ -3925,10 +4032,14 @@ _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length)
         PyErr_NoMemory();
         return -1;
     }
-    pending->provider = provider;
     pending->is_counted_loop = 1;
     pending->loop_desc = desc;
-    pending->loop_desc.callable = Py_XNewRef(desc.callable);
+    for (uint8_t s = 0; s < pending->loop_desc.stmt_count; s++) {
+        pending->loop_desc.stmts[s].rhs.callable =
+            Py_XNewRef(pending->loop_desc.stmts[s].rhs.callable);
+        pending->loop_desc.stmts[s].rhs.const_obj =
+            Py_XNewRef(pending->loop_desc.stmts[s].rhs.const_obj);
+    }
 
     /* Replace _ITER_CHECK_RANGE in-place with _EXT_LOOP_REGION_EXEC. */
     buffer[check_idx].opcode = _EXT_LOOP_REGION_EXEC;
@@ -4249,24 +4360,5 @@ PyJit_RegionGetContext(const PyJitRegionView *region, PyJitRegionContext *out)
         return -1;
     }
     *out = region->region->context;
-    return 0;
-}
-
-PyAPI_FUNC(int)
-PyJit_NodeGetEffectContract(const PyJitNodeRef *node, PyJitEffectContract *out)
-{
-    if (node == NULL || out == NULL || out->struct_size != sizeof(*out)) {
-        return -1;
-    }
-    memset(out, 0, sizeof(*out));
-    out->struct_size = sizeof(*out);
-    out->reads_arg_mask = (uint8_t)((1u << node->operand_count) - 1u);
-    out->writes_arg_mask = node->summary.mutation == PYJIT_MUTATION_ARGUMENT ? 1u : 0u;
-    out->may_call_host = node->summary.may_call_host;
-    out->may_release_gil = node->summary.may_release_gil;
-    out->may_raise = node->summary.may_raise;
-    out->fresh_output = node->summary.result_alias == PYJIT_ALIAS_FRESH ? 1u : 0u;
-    out->rollback_mode = node->summary.replayability == PYJIT_REPLAYABLE ? 1u : 0u;
-    out->exact_result_type = node->summary.exact_result_type;
     return 0;
 }

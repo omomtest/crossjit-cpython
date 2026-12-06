@@ -75,6 +75,8 @@ typedef struct {
     CrossJitStoreTargetPlan store_target;
     /* Host counted-loop lifting plan (v4 P1). */
     uint8_t is_counted_loop;
+    uint8_t loop_plan_prepared;
+    PyJitLoopPlan *loop_plan;
     PyJitLoopDesc loop_desc;
 } CrossJitExecutorPlan;
 
