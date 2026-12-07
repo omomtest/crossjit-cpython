@@ -63,9 +63,12 @@ typedef struct {
     uint8_t type_guard_inputs[PYJIT_REGION_MAX_NODES * 2];
     PyTypeObject *type_guard_types[PYJIT_REGION_MAX_NODES * 2];
     /* Non-negative entries index the consumed stack slice. Negative entries
-     * encode local N as -(N + 1), except INT16_MIN for an owned constant. */
+     * encode local N as -(N + 1), except INT16_MIN for an owned constant or
+     * a deferred subscript view (input_subscrs[i].enabled). */
     int16_t input_sources[PYJIT_REGION_MAX_LIVE_INS];
     PyObject *input_constants[PYJIT_REGION_MAX_LIVE_INS]; /* owned or NULL */
+    uint8_t has_subscr_inputs;
+    CrossJitStoreTargetPlan input_subscrs[PYJIT_REGION_MAX_LIVE_INS];
     /* Adaptive guard-miss deactivation (v4): prevents high-miss sites from
      * paying repeated Provider guard overhead. */
     uint32_t adaptive_guard_hits;
@@ -133,7 +136,8 @@ PyJitResult _PyCrossJit_ExecutorRunLoopRegion(
 int _PyCrossJit_ExecutorPrepareInputs(
     struct _PyExecutorObject *executor, uint32_t plan_index,
     _PyInterpreterFrame *frame, _PyStackRef *stack_inputs,
-    Py_ssize_t stack_input_count, PyObject **inputs, Py_ssize_t capacity);
+    Py_ssize_t stack_input_count, PyObject **inputs, Py_ssize_t capacity,
+    uint32_t *owned_mask_out);
 
 #ifdef __cplusplus
 }

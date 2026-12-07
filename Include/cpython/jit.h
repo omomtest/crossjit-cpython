@@ -21,12 +21,12 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 
-#define PYJIT_PROVIDER_ABI_VERSION 5u
+#define PYJIT_PROVIDER_ABI_VERSION 6u
 #define PYJIT_PROVIDER_ABI_VERSION_V4 4u
 #define PYJIT_CALL_DESCRIPTOR_VERSION 1u
 #define PYJIT_SINGLE_NODE_REGION_CAPABILITY 1
-#define PYJIT_REGION_MAX_NODES 12u
-#define PYJIT_REGION_MAX_LIVE_INS 16u
+#define PYJIT_REGION_MAX_NODES 24u
+#define PYJIT_REGION_MAX_LIVE_INS 24u
 #define PYJIT_OPERATION_MAX_OPERANDS 8u
 #define PYJIT_OPERATION_MAX_RESULTS 4u
 #define PYJIT_UNARY_NEGATIVE 1
@@ -187,11 +187,27 @@ typedef struct {
 } PyJitSubscriptDim;
 
 typedef struct {
+    uint32_t struct_size;
     PyObject *container;   /* borrowed target container */
     uint8_t is_tuple;      /* 1 if tuple subscript, 0 if single dim */
     uint8_t ndim;          /* 1..PYJIT_STORE_MAX_DIMS */
     PyJitSubscriptDim dims[PYJIT_STORE_MAX_DIMS];
 } PyJitStoreTarget;
+
+/* Unified region execution request (ABI v6).
+ * Covers unguarded execution (guards == NULL), guarded execution
+ * (guards != NULL, store_target == NULL), and store-fused write-back
+ * execution (store_target != NULL, result == NULL). All region optimization
+ * tiers share this single atomic execution entry point. */
+typedef struct {
+    uint32_t struct_size;
+    PyJitGuardPlan *guards;               /* optional; NULL if guards already ran */
+    PyObject *const *inputs;              /* borrowed input values */
+    Py_ssize_t input_count;
+    const PyJitStoreTarget *store_target; /* optional; non-NULL for write-back fusion */
+    PyJitResult *guard_status;            /* out; required when guards != NULL */
+    PyObject **result;                    /* out; required when store_target == NULL */
+} PyJitExecArgs;
 
 /* Host-side domain-agnostic counted-loop skeleton (ABI v5).
  * Host extracts only the range induction variable, loop-invariant locals, and
@@ -200,12 +216,43 @@ typedef struct {
 #define PYJIT_LOOP_MAX_DIMS 4u
 #define PYJIT_LOOP_MAX_STMTS 4u
 #define PYJIT_LOOP_MAX_INV_LOCALS 4u
+#define PYJIT_LOOP_MAX_EXTRA_LOCALS 6u
+#define PYJIT_LOOP_MAX_AXPY_TERMS 2u
 
 typedef struct {
     int8_t iv_coeff;       /* 0 or 1 */
     int16_t local;         /* >= 0 if invariant local index, -1 if none */
     Py_ssize_t offset;     /* constant offset (e.g. -1 in j - 1) */
 } PyJitAffineIndex;
+
+typedef struct {
+    uint8_t kind;          /* PYJIT_SUBSCR_INDEX or PYJIT_SUBSCR_SLICE */
+    PyJitAffineIndex index;
+    uint8_t has_start;
+    uint8_t has_stop;
+    uint8_t has_step;
+    PyJitAffineIndex start;
+    PyJitAffineIndex stop;
+    PyJitAffineIndex step;
+} PyJitLoopSliceDim;
+
+typedef struct {
+    int16_t scale_local;      /* optional invariant scalar local, -1 if none */
+    int16_t scalar_arr_local; /* optional indexed scalar array local, -1 if none */
+    uint8_t scalar_ndim;
+    PyJitAffineIndex scalar_idx[PYJIT_LOOP_MAX_DIMS];
+    int16_t vec_arr_local;    /* vector-slice array local */
+    uint8_t vec_ndim;
+    PyJitLoopSliceDim vec_dims[PYJIT_LOOP_MAX_DIMS];
+} PyJitLoopAxpyTerm;
+
+typedef struct {
+    int16_t dst_local;
+    uint8_t dst_ndim;
+    PyJitLoopSliceDim dst_dims[PYJIT_LOOP_MAX_DIMS];
+    uint8_t term_count;
+    PyJitLoopAxpyTerm terms[PYJIT_LOOP_MAX_AXPY_TERMS];
+} PyJitLoopSliceAxpy;
 
 typedef enum {
     PYJIT_LOOP_EXPR_SUBSCR = 1, /* container[idx...] */
@@ -225,6 +272,7 @@ typedef struct {
 typedef enum {
     PYJIT_LOOP_STMT_LOCAL_UPDATE  = 1, /* local = op(local, rhs) */
     PYJIT_LOOP_STMT_SUBSCR_UPDATE = 2, /* container[idx] = op(container[idx], rhs) */
+    PYJIT_LOOP_STMT_SLICE_AXPY    = 3, /* dst[slice] += sum_t (scale * S[idx] * V[slice]) */
 } PyJitLoopStmtKind;
 
 typedef struct {
@@ -237,6 +285,7 @@ typedef struct {
 } PyJitLoopStmt;
 
 typedef struct {
+    uint32_t struct_size;
     int16_t iv_local;
     int16_t container_local;
     int16_t acc_local;
@@ -244,9 +293,13 @@ typedef struct {
     PyJitLoopStmt stmts[PYJIT_LOOP_MAX_STMTS];
     uint8_t inv_local_count;
     int16_t inv_locals[PYJIT_LOOP_MAX_INV_LOCALS];
+    uint8_t extra_local_count;
+    int16_t extra_locals[PYJIT_LOOP_MAX_EXTRA_LOCALS];
+    PyJitLoopSliceAxpy slice_axpy;
 } PyJitLoopDesc;
 
 typedef struct {
+    uint32_t struct_size;
     const PyJitLoopDesc *desc;
     Py_ssize_t start;
     Py_ssize_t step;
@@ -254,6 +307,7 @@ typedef struct {
     PyObject *container;
     PyObject *acc_in;
     Py_ssize_t inv_values[PYJIT_LOOP_MAX_INV_LOCALS];
+    PyObject *extra_objs[PYJIT_LOOP_MAX_EXTRA_LOCALS];
     PyObject **acc_out;
     Py_ssize_t *completed;
 } PyJitLoopExecArgs;
@@ -388,6 +442,19 @@ typedef struct {
     PyJitResult (*run_counted_loop)(PyJitLoopPlan *plan,
                                     const PyJitLoopExecArgs *args);
     void (*destroy_loop_plan)(PyJitLoopPlan *plan);
+    /* Optional, size-gated v5 slice-through input view hook. Resolves a
+     * Host-extracted subscript/slice descriptor into a read-only view object
+     * without Python slice/tuple allocation. Must return NULL without setting
+     * an exception on out-of-bounds, invalid step, or unsupported container so
+     * Host cleanly deopts to exact Python evaluation. */
+    PyObject *(*resolve_subscript)(const PyJitStoreTarget *target);
+    /* Unified ABI v6 region execution entry point. When non-NULL, Host routes
+     * unguarded, guarded, and (when supports_store_fusion is set) store-fused
+     * region execution through this single callback. Legacy separate callbacks
+     * remain supported for backward compatibility with v4/synthetic providers. */
+    PyJitResult (*execute_region)(PyJitExecPlan *plan,
+                                  const PyJitExecArgs *args);
+    uint8_t supports_store_fusion;
 } PyJitProviderSpec;
 
 PyAPI_FUNC(int) PyJit_RegisterProvider(const PyJitProviderSpec *spec);

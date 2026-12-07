@@ -6010,12 +6010,18 @@ dummy_func(
         op(_EXT_GUARD, (plan_index/1, args[oparg] -- args[oparg])) {
             EXIT_IF(oparg > PYJIT_REGION_MAX_LIVE_INS);
             PyObject *inputs[PYJIT_REGION_MAX_LIVE_INS];
+            uint32_t owned_mask = 0;
             int input_count = _PyCrossJit_ExecutorPrepareInputs(
                 current_executor, (uint32_t)plan_index, frame, args, oparg,
-                inputs, PYJIT_REGION_MAX_LIVE_INS);
+                inputs, PYJIT_REGION_MAX_LIVE_INS, &owned_mask);
             EXIT_IF(input_count < 0);
             PyJitResult status = _PyCrossJit_ExecutorRunGuards(
                 current_executor, (uint32_t)plan_index, inputs, input_count);
+            while (owned_mask) {
+                int bit = __builtin_ctz(owned_mask);
+                owned_mask &= owned_mask - 1;
+                Py_DECREF(inputs[bit]);
+            }
             if (status == PYJIT_RESULT_ERROR) {
                 ERROR_NO_POP();
             }
@@ -6027,14 +6033,20 @@ dummy_func(
         op(_EXT_REGION_EXEC, (plan_index/1, args[oparg] -- res)) {
             EXIT_IF(oparg > PYJIT_REGION_MAX_LIVE_INS);
             PyObject *inputs[PYJIT_REGION_MAX_LIVE_INS];
+            uint32_t owned_mask = 0;
             int input_count = _PyCrossJit_ExecutorPrepareInputs(
                 current_executor, (uint32_t)plan_index, frame, args, oparg,
-                inputs, PYJIT_REGION_MAX_LIVE_INS);
+                inputs, PYJIT_REGION_MAX_LIVE_INS, &owned_mask);
             EXIT_IF(input_count < 0);
             PyObject *result = NULL;
             PyJitResult status = _PyCrossJit_ExecutorRunRegion(
                 current_executor, (uint32_t)plan_index, inputs, input_count,
                 &result);
+            while (owned_mask) {
+                int bit = __builtin_ctz(owned_mask);
+                owned_mask &= owned_mask - 1;
+                Py_DECREF(inputs[bit]);
+            }
             if (status == PYJIT_RESULT_ERROR) {
                 ERROR_NO_POP();
             }
@@ -6057,13 +6069,19 @@ dummy_func(
         op(_EXT_STORE_REGION_EXEC, (plan_index/1, args[oparg] -- )) {
             EXIT_IF(oparg > PYJIT_REGION_MAX_LIVE_INS);
             PyObject *inputs[PYJIT_REGION_MAX_LIVE_INS];
+            uint32_t owned_mask = 0;
             int input_count = _PyCrossJit_ExecutorPrepareInputs(
                 current_executor, (uint32_t)plan_index, frame, args, oparg,
-                inputs, PYJIT_REGION_MAX_LIVE_INS);
+                inputs, PYJIT_REGION_MAX_LIVE_INS, &owned_mask);
             EXIT_IF(input_count < 0);
             PyJitResult status = _PyCrossJit_ExecutorRunStoreRegion(
                 current_executor, (uint32_t)plan_index, frame,
                 inputs, input_count);
+            while (owned_mask) {
+                int bit = __builtin_ctz(owned_mask);
+                owned_mask &= owned_mask - 1;
+                Py_DECREF(inputs[bit]);
+            }
             if (status == PYJIT_RESULT_ERROR) {
                 ERROR_NO_POP();
             }

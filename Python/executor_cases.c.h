@@ -20842,10 +20842,11 @@
                 JUMP_TO_JUMP_TARGET();
             }
             PyObject *inputs[PYJIT_REGION_MAX_LIVE_INS];
+            uint32_t owned_mask = 0;
             _PyFrame_SetStackPointer(frame, stack_pointer);
             int input_count = _PyCrossJit_ExecutorPrepareInputs(
                 current_executor, (uint32_t)plan_index, frame, args, oparg,
-                inputs, PYJIT_REGION_MAX_LIVE_INS);
+                inputs, PYJIT_REGION_MAX_LIVE_INS, &owned_mask);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             if (input_count < 0) {
                 UOP_STAT_INC(uopcode, miss);
@@ -20856,6 +20857,15 @@
             PyJitResult status = _PyCrossJit_ExecutorRunGuards(
                 current_executor, (uint32_t)plan_index, inputs, input_count);
             stack_pointer = _PyFrame_GetStackPointer(frame);
+            while (owned_mask) {
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                int bit = __builtin_ctz(owned_mask);
+                stack_pointer = _PyFrame_GetStackPointer(frame);
+                owned_mask &= owned_mask - 1;
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                Py_DECREF(inputs[bit]);
+                stack_pointer = _PyFrame_GetStackPointer(frame);
+            }
             if (status == PYJIT_RESULT_ERROR) {
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_ERROR();
@@ -20887,10 +20897,11 @@
                 JUMP_TO_JUMP_TARGET();
             }
             PyObject *inputs[PYJIT_REGION_MAX_LIVE_INS];
+            uint32_t owned_mask = 0;
             _PyFrame_SetStackPointer(frame, stack_pointer);
             int input_count = _PyCrossJit_ExecutorPrepareInputs(
                 current_executor, (uint32_t)plan_index, frame, args, oparg,
-                inputs, PYJIT_REGION_MAX_LIVE_INS);
+                inputs, PYJIT_REGION_MAX_LIVE_INS, &owned_mask);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             if (input_count < 0) {
                 UOP_STAT_INC(uopcode, miss);
@@ -20903,6 +20914,15 @@
                 current_executor, (uint32_t)plan_index, inputs, input_count,
                 &result);
             stack_pointer = _PyFrame_GetStackPointer(frame);
+            while (owned_mask) {
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                int bit = __builtin_ctz(owned_mask);
+                stack_pointer = _PyFrame_GetStackPointer(frame);
+                owned_mask &= owned_mask - 1;
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                Py_DECREF(inputs[bit]);
+                stack_pointer = _PyFrame_GetStackPointer(frame);
+            }
             if (status == PYJIT_RESULT_ERROR) {
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_ERROR();
@@ -20943,10 +20963,11 @@
                 JUMP_TO_JUMP_TARGET();
             }
             PyObject *inputs[PYJIT_REGION_MAX_LIVE_INS];
+            uint32_t owned_mask = 0;
             _PyFrame_SetStackPointer(frame, stack_pointer);
             int input_count = _PyCrossJit_ExecutorPrepareInputs(
                 current_executor, (uint32_t)plan_index, frame, args, oparg,
-                inputs, PYJIT_REGION_MAX_LIVE_INS);
+                inputs, PYJIT_REGION_MAX_LIVE_INS, &owned_mask);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             if (input_count < 0) {
                 UOP_STAT_INC(uopcode, miss);
@@ -20958,6 +20979,15 @@
                 current_executor, (uint32_t)plan_index, frame,
                 inputs, input_count);
             stack_pointer = _PyFrame_GetStackPointer(frame);
+            while (owned_mask) {
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                int bit = __builtin_ctz(owned_mask);
+                stack_pointer = _PyFrame_GetStackPointer(frame);
+                owned_mask &= owned_mask - 1;
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                Py_DECREF(inputs[bit]);
+                stack_pointer = _PyFrame_GetStackPointer(frame);
+            }
             if (status == PYJIT_RESULT_ERROR) {
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_ERROR();
