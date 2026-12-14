@@ -669,6 +669,27 @@ optimize_uops(
         return 0;
     }
 
+    /* The semantics-only mode measures provider analysis without changing the
+     * executable trace, which is useful for CrossJIT ablation experiments. */
+    if (!_PyCrossJit_IsSemanticsOnly() && _PyCrossJit_IsEnabled()) {
+        int loop_lifted = _PyCrossJit_TryLiftCountedLoop(
+            (PyCodeObject *)func->func_code,
+            ctx->out_buffer.start, uop_buffer_length(&ctx->out_buffer));
+        if (loop_lifted < 0) {
+            goto error;
+        }
+        if (loop_lifted == 0 && ctx->crossjit != NULL) {
+            if (_PyCrossJit_FormRegions(
+                    ctx->crossjit, ctx->out_buffer.start,
+                    uop_buffer_length(&ctx->out_buffer)) < 0 ||
+                _PyCrossJit_RewriteRegions(
+                    ctx->crossjit, ctx->out_buffer.start,
+                    uop_buffer_length(&ctx->out_buffer)) < 0) {
+                goto error;
+            }
+        }
+    }
+
     /* Either reached the end or cannot optimize further, but there
      * would be no benefit in retrying later */
     _Py_uop_abstractcontext_fini(ctx);
