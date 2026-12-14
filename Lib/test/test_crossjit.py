@@ -226,10 +226,9 @@ class CrossJitSyntheticProviderTests(unittest.TestCase):
                 support.gc_collect()
                 self.assertIsNone(observed())
 
-    def test_optional_single_node_capability_and_legacy_size(self):
-        for capability, combined, expected in ((0, 0, False), (1, 0, True),
-                                                (1, 1, True), (1, -1, False)):
-            with self.subTest(capability=capability, combined=combined):
+    def test_optional_single_node_capability(self):
+        for capability, expected in ((0, False), (1, True)):
+            with self.subTest(capability=capability):
                 namespace = {}
                 exec("def fused(a, b, count):\n"
                      "    for _ in range(count):\n"
@@ -239,7 +238,7 @@ class CrossJitSyntheticProviderTests(unittest.TestCase):
                 self.functions.append(function)
                 internal.crossjit_reset_stats()
                 internal.crossjit_synthetic_configure(0, 1, 1, 0, 0, 0,
-                                                      combined, capability)
+                                                      1, capability)
                 self.assertEqual(function(Box(1), Box(2),
                                           internal.TIER2_THRESHOLD * 2).value, 3)
                 stats = internal.crossjit_stats()
@@ -498,34 +497,32 @@ class CrossJitSyntheticProviderTests(unittest.TestCase):
         self.assertEqual(lifetime["exec_destroyed"], 3)
         self.functions.clear()
 
-    def test_combined_guard_protocol_and_short_spec_compatibility(self):
-        for mode in (1, -1):
-            with self.subTest(combined=mode):
-                internal.crossjit_reset_stats()
-                function = self.run_new(f"combined-{mode}.py", combined=mode)
-                stats = internal.crossjit_stats()
-                self.assertGreater(stats["guard_hits"], 0)
-                self.assertEqual(stats["guard_hits"], stats["exec_hits"])
-                self.assertEqual(stats["combined_guard_exec_calls"] > 0, mode == 1)
-                values = (Box(1), Box(2), Box(3))
-                references = tuple(sys.getrefcount(value) for value in values)
-                for _ in range(64):
-                    self.assertEqual(function(*values, 2).value, 6)
-                self.assertEqual(tuple(sys.getrefcount(value) for value in values), references)
-                misses = stats["exec_misses"]
-                result = function(Box(1, token=9), Box(2), Box(3), 2)
-                self.assertEqual(result.value, 6)
-                self.assertGreater(internal.crossjit_stats()["guard_misses"], 0)
-                self.assertEqual(internal.crossjit_stats()["exec_misses"], misses)
-                result = function(Box(1, miss=True), Box(2), Box(3), 2)
-                self.assertEqual(result.value, 6)
-                self.assertGreater(internal.crossjit_stats()["exec_misses"], misses)
-                with self.assertRaisesRegex(RuntimeError, "synthetic execution error"):
-                    function(Box(1, error=True), Box(2), Box(3), 2)
-                with self.assertRaisesRegex(RuntimeError, "synthetic guard error"):
-                    function(Box(1, token=ExplodingToken()), Box(2), Box(3), 2)
-                internal.invalidate_executors(function.__code__)
-                internal.clear_executor_deletion_list()
+    def test_combined_guard_protocol(self):
+        internal.crossjit_reset_stats()
+        function = self.run_new("combined-1.py", combined=1)
+        stats = internal.crossjit_stats()
+        self.assertGreater(stats["guard_hits"], 0)
+        self.assertEqual(stats["guard_hits"], stats["exec_hits"])
+        self.assertGreater(stats["combined_guard_exec_calls"], 0)
+        values = (Box(1), Box(2), Box(3))
+        references = tuple(sys.getrefcount(value) for value in values)
+        for _ in range(64):
+            self.assertEqual(function(*values, 2).value, 6)
+        self.assertEqual(tuple(sys.getrefcount(value) for value in values), references)
+        misses = stats["exec_misses"]
+        result = function(Box(1, token=9), Box(2), Box(3), 2)
+        self.assertEqual(result.value, 6)
+        self.assertGreater(internal.crossjit_stats()["guard_misses"], 0)
+        self.assertEqual(internal.crossjit_stats()["exec_misses"], misses)
+        result = function(Box(1, miss=True), Box(2), Box(3), 2)
+        self.assertEqual(result.value, 6)
+        self.assertGreater(internal.crossjit_stats()["exec_misses"], misses)
+        with self.assertRaisesRegex(RuntimeError, "synthetic execution error"):
+            function(Box(1, error=True), Box(2), Box(3), 2)
+        with self.assertRaisesRegex(RuntimeError, "synthetic guard error"):
+            function(Box(1, token=ExplodingToken()), Box(2), Box(3), 2)
+        internal.invalidate_executors(function.__code__)
+        internal.clear_executor_deletion_list()
 
     def test_combined_guard_rejects_provider_protocol_violation(self):
         for mode, message in ((2, "execution proceeded after failed guards"),

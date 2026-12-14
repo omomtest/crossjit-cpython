@@ -3571,24 +3571,34 @@ synthetic_crossjit_run_region(PyJitExecPlan *plan,
 }
 
 static PyJitResult
-synthetic_crossjit_run_guarded_region(PyJitGuardPlan *guards, PyJitExecPlan *plan,
-                                     PyObject *const *inputs, Py_ssize_t count,
-                                     PyJitResult *guard_status, PyObject **result)
+synthetic_crossjit_execute(PyJitExecPlan *plan, const PyJitExecRequest *req)
 {
-    if (synthetic_crossjit_combined_case == 2) {
-        *guard_status = PYJIT_RESULT_MISS;
-        *result = PyLong_FromLong(42);
-        return PYJIT_RESULT_HIT;
-    }
-    if (synthetic_crossjit_combined_case == 3) {
-        *guard_status = (PyJitResult)99;
+    if (req == NULL || req->struct_size < sizeof(*req)) {
         return PYJIT_RESULT_MISS;
     }
-    *guard_status = synthetic_crossjit_run_guards(guards, inputs, count);
-    if (*guard_status != PYJIT_RESULT_HIT) {
-        return *guard_status;
+    if (req->mode == PYJIT_EXEC_GUARDS_ONLY) {
+        return synthetic_crossjit_run_guards(req->guards, req->inputs, req->input_count);
     }
-    return synthetic_crossjit_run_region(plan, inputs, count, result);
+    if (req->mode != PYJIT_EXEC_STRAIGHT_LINE) {
+        return PYJIT_RESULT_MISS;
+    }
+    if (req->guards != NULL) {
+        if (synthetic_crossjit_combined_case == 2) {
+            *req->guard_status = PYJIT_RESULT_MISS;
+            *req->result = PyLong_FromLong(42);
+            return PYJIT_RESULT_HIT;
+        }
+        if (synthetic_crossjit_combined_case == 3) {
+            *req->guard_status = (PyJitResult)99;
+            return PYJIT_RESULT_MISS;
+        }
+        *req->guard_status = synthetic_crossjit_run_guards(
+            req->guards, req->inputs, req->input_count);
+        if (*req->guard_status != PYJIT_RESULT_HIT) {
+            return *req->guard_status;
+        }
+    }
+    return synthetic_crossjit_run_region(plan, req->inputs, req->input_count, req->result);
 }
 
 static void
@@ -3630,8 +3640,7 @@ static PyJitProviderSpec synthetic_crossjit_provider = {
     .prepare_region = synthetic_crossjit_prepare,
     .lower_guards = synthetic_crossjit_lower_guards,
     .lower_region = synthetic_crossjit_lower_region,
-    .run_guards = synthetic_crossjit_run_guards,
-    .run_region = synthetic_crossjit_run_region,
+    .execute = synthetic_crossjit_execute,
     .destroy_contract = synthetic_crossjit_destroy_contract,
     .destroy_guard_plan = synthetic_crossjit_destroy_guard,
     .destroy_exec_plan = synthetic_crossjit_destroy_exec,
@@ -3711,10 +3720,7 @@ crossjit_synthetic_configure(PyObject *Py_UNUSED(module), PyObject *args)
         synthetic_crossjit_combined_case > 3) {
         return PyErr_Format(PyExc_ValueError, "invalid combined guard configuration");
     }
-    synthetic_crossjit_provider.struct_size = synthetic_crossjit_combined_case == -1 ?
-        offsetof(PyJitProviderSpec, run_guarded_region) : sizeof(PyJitProviderSpec);
-    synthetic_crossjit_provider.run_guarded_region = synthetic_crossjit_combined_case ?
-        synthetic_crossjit_run_guarded_region : NULL;
+    synthetic_crossjit_provider.struct_size = sizeof(PyJitProviderSpec);
     synthetic_crossjit_provider.supports_single_node_regions = !!single_nodes;
     Py_RETURN_NONE;
 }

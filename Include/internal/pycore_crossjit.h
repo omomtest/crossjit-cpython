@@ -76,10 +76,9 @@ typedef struct {
     uint8_t adaptive_deactivated;
     /* In-place STORE_SUBSCR write-back fusion plan (v4 P0). */
     CrossJitStoreTargetPlan store_target;
-    /* Host counted-loop lifting plan (v4 P1). */
+    /* Host counted-loop lifting plan (unified into exec_plan in ABI v8). */
     uint8_t is_counted_loop;
     uint8_t loop_plan_prepared;
-    PyJitLoopPlan *loop_plan;
     PyJitLoopDesc loop_desc;
 } CrossJitExecutorPlan;
 
@@ -109,7 +108,7 @@ int _PyCrossJit_FormRegions(CrossJitAnalysisState *state,
                             _PyUOpInstruction *buffer, int length);
 int _PyCrossJit_RewriteRegions(CrossJitAnalysisState *state,
                                _PyUOpInstruction *buffer, int length);
-int _PyCrossJit_TryLiftCountedLoop(_PyUOpInstruction *buffer, int length);
+int _PyCrossJit_TryLiftCountedLoop(PyCodeObject *co, _PyUOpInstruction *buffer, int length);
 
 /* Releases every plan exactly once when an executor is invalidated or freed. */
 void _PyCrossJit_ExecutorPlansClear(struct _PyExecutorObject *executor);
