@@ -678,7 +678,11 @@ optimize_uops(
         if (loop_lifted < 0) {
             goto error;
         }
-        if (loop_lifted == 0 && ctx->crossjit != NULL) {
+        /* Keep ordinary regions resident in the loop body even when an
+         * optional counted-loop plan is attached at _ITER_CHECK_RANGE, so
+         * loop rejection, guard misses, or partial-prefix fallbacks still
+         * execute the Host-proven ordinary regions (restructure.md §2.3). */
+        if (ctx->crossjit != NULL) {
             if (_PyCrossJit_FormRegions(
                     ctx->crossjit, ctx->out_buffer.start,
                     uop_buffer_length(&ctx->out_buffer)) < 0 ||

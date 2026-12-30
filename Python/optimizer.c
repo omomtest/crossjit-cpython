@@ -7,7 +7,8 @@
 #include "pycore_backoff.h"
 #include "pycore_bitutils.h"        // _Py_popcount32()
 #include "pycore_ceval.h"       // _Py_set_eval_breaker_bit
-#include "pycore_code.h"            // _Py_GetBaseCodeUnit
+#include "pycore_code.h"
+#include "pycore_crossjit.h"            // _Py_GetBaseCodeUnit
 #include "pycore_interpframe.h"
 #include "pycore_object.h"          // _PyObject_GC_UNTRACK()
 #include "pycore_opcode_metadata.h" // _PyOpcode_OpName[]
@@ -1064,14 +1065,24 @@ _PyJit_translate_single_bytecode_to_trace(
                     _PyJitTracerTranslatorState *ts_depth = &tracer->translator_state;
                     int32_t frame_penalty = compute_frame_penalty(tstate->interp->opt_config.fitness_initial);
                     if (ts_depth->frame_depth <= 0) {
-                        // Returning past the traced root is normal for guarded
-                        // caller continuation. Charge a small penalty so these
-                        // paths still terminate.
-                        int32_t underflow_penalty = frame_penalty / 4;
-                        ts_depth->fitness -= underflow_penalty;
-                        DPRINTF(3, "  %s: underflow penalty=-%d -> fitness=%d\n",
-                                _PyOpcode_uop_name[uop], underflow_penalty,
-                                ts_depth->fitness);
+                        /* For CrossJIT function-entry (RESUME_CHECK_JIT) traces, stop
+                         * cleanly at the root function's return so the compiled executor
+                         * is call-site independent and never pollutes with caller loops. */
+                        if (uop == _RETURN_VALUE && _PyCrossJit_IsEnabled() &&
+                            tracer->initial_state.jump_backward_instr != NULL &&
+                            tracer->initial_state.jump_backward_instr[0].op.code == RESUME_CHECK_JIT) {
+                            ts_depth->fitness = 0;
+                        }
+                        else {
+                            // Returning past the traced root is normal for guarded
+                            // caller continuation. Charge a small penalty so these
+                            // paths still terminate.
+                            int32_t underflow_penalty = frame_penalty / 4;
+                            ts_depth->fitness -= underflow_penalty;
+                            DPRINTF(3, "  %s: underflow penalty=-%d -> fitness=%d\n",
+                                    _PyOpcode_uop_name[uop], underflow_penalty,
+                                    ts_depth->fitness);
+                        }
                     }
                     else {
                         // Symmetric with push: net-zero frame impact.

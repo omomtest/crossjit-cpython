@@ -21,7 +21,7 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 
-#define PYJIT_PROVIDER_ABI_VERSION 8u
+#define PYJIT_PROVIDER_ABI_VERSION 9u
 #define PYJIT_CALL_DESCRIPTOR_VERSION 1u
 #define PYJIT_SINGLE_NODE_REGION_CAPABILITY 1
 #define PYJIT_REGION_MAX_NODES 24u
@@ -171,6 +171,7 @@ typedef enum {
 typedef enum {
     PYJIT_SUBSCR_INDEX = 1,
     PYJIT_SUBSCR_SLICE = 2,
+    PYJIT_SUBSCR_NEWAXIS = 3,
 } PyJitSubscriptKind;
 
 typedef struct {
@@ -207,17 +208,19 @@ typedef enum {
  * Host extracts only the range induction variable, loop-invariant locals, and
  * generic update statements; Providers classify and lower domain patterns via
  * prepare_counted_loop / run_counted_loop. */
-#define PYJIT_LOOP_MAX_DIMS 4u
-#define PYJIT_LOOP_MAX_STMTS 4u
+#define PYJIT_LOOP_MAX_DIMS 6u
+#define PYJIT_LOOP_MAX_STMTS 8u
 #define PYJIT_LOOP_MAX_INV_LOCALS 8u
 #define PYJIT_LOOP_MAX_EXTRA_LOCALS 16u
 #define PYJIT_LOOP_MAX_DAG_INPUTS 16u
-#define PYJIT_LOOP_MAX_DAG_NODES 16u
+#define PYJIT_LOOP_MAX_DAG_NODES 32u
 #define PYJIT_LOOP_OP_UNARY_NEGATIVE 0x1000
 
 typedef struct {
-    int8_t iv_coeff;       /* 0 or 1 */
+    int8_t iv_coeff;       /* coeff of current loop iv (0, 1, 2, ...) */
+    int8_t local_coeff;    /* coeff of local (0 => 1 when local >= 0) */
     int16_t local;         /* >= 0 if invariant local index, -1 if none */
+    int16_t local2_plus1;  /* > 0 if second invariant local (index = local2_plus1 - 1) */
     Py_ssize_t offset;     /* constant offset (e.g. -1 in j - 1) */
 } PyJitAffineIndex;
 
@@ -259,7 +262,9 @@ typedef struct {
     uint8_t left;              /* slot index */
     uint8_t right;             /* slot index */
     uint8_t output;            /* slot index (= input_count + node_idx) */
-    PyObject *callable;        /* optional 2-arg callable (owned by Host plan, borrowed during prepare/run) */
+    PyObject *callable;        /* optional 1/2-arg callable (owned by Host plan, borrowed during prepare/run) */
+    PyObject *kw_names;        /* optional 1-element keyword names tuple for CALL_KW (owned by Host plan) */
+    PyObject *kw_val;          /* optional constant keyword value for CALL_KW (owned by Host plan) */
 } PyJitLoopDagNode;
 
 /* Domain-agnostic Loop-over-DAG descriptor (ABI v7).
@@ -293,22 +298,45 @@ typedef struct {
     PyObject *const_obj;   /* owned by Host plan, borrowed during prepare/run */
 } PyJitLoopExpr;
 
+#define PYJIT_LOOP_MAX_INNER_LOOPS 2u
+
 typedef enum {
     PYJIT_LOOP_STMT_LOCAL_UPDATE  = 1, /* local = op(local, rhs) */
     PYJIT_LOOP_STMT_SUBSCR_UPDATE = 2, /* container[idx] = op(container[idx], rhs) */
     PYJIT_LOOP_STMT_SLICE_DAG     = 3, /* dst[slice] <op=> DAG(slices, scalars, consts) */
+    PYJIT_LOOP_STMT_INNER_LOOP    = 4, /* nested counted range loop (index in binary_op) */
+    PYJIT_LOOP_STMT_METHOD_CALL0  = 5, /* target_local = getattr(rhs.container_local, rhs.const_obj)() */
 } PyJitLoopStmtKind;
 
 typedef struct {
     PyJitLoopStmtKind kind;
-    int binary_op;         /* Python NB_* opcode */
+    int binary_op;         /* Python NB_* opcode, or inner_loops[] index for INNER_LOOP */
     int16_t target_local;
     uint8_t target_ndim;
     PyJitAffineIndex target_idx[PYJIT_LOOP_MAX_DIMS];
     PyJitLoopExpr rhs;
 } PyJitLoopStmt;
 
+struct PyJitLoopDesc;
+
 typedef struct {
+    int16_t iv_local;          /* inner induction variable local */
+    uint8_t has_start;         /* 0 => start = 0 */
+    uint8_t has_step;          /* 0 => step = 1 */
+    PyJitAffineIndex start;    /* affine in outer iv + inv local + offset */
+    PyJitAffineIndex stop;     /* affine in outer iv + inv local + offset */
+    PyJitAffineIndex step;
+    int16_t start_shape_local; /* >= 0 if start == getattr(extra_local, start_attr_name)[start_shape_axis] */
+    uint8_t start_shape_axis;
+    PyObject *start_attr_name; /* owned by Host plan, borrowed during prepare/run */
+    int16_t stop_shape_local;  /* >= 0 if stop == getattr(extra_local, stop_attr_name)[stop_shape_axis] */
+    uint8_t stop_shape_axis;
+    int16_t stop_shape_div;    /* 0 or 1 => no division; > 1 => // stop_shape_div */
+    PyObject *stop_attr_name;  /* owned by Host plan, borrowed during prepare/run */
+    struct PyJitLoopDesc *body;/* heap-allocated inner loop desc, owned by outer plan */
+} PyJitInnerLoopSpec;
+
+typedef struct PyJitLoopDesc {
     uint32_t struct_size;
     int16_t iv_local;
     int16_t container_local;
@@ -320,6 +348,8 @@ typedef struct {
     uint8_t extra_local_count;
     int16_t extra_locals[PYJIT_LOOP_MAX_EXTRA_LOCALS];
     PyJitLoopSliceDag slice_dags[PYJIT_LOOP_MAX_STMTS];
+    uint8_t inner_loop_count;
+    PyJitInnerLoopSpec inner_loops[PYJIT_LOOP_MAX_INNER_LOOPS];
 } PyJitLoopDesc;
 
 typedef struct {

@@ -44,6 +44,22 @@ typedef struct {
     CrossJitStoreDimPlan dims[PYJIT_STORE_MAX_DIMS];
 } CrossJitStoreTargetPlan;
 
+/* Host-side global and module-attribute binding guard for bytecode-lifted loops. */
+#define CROSSJIT_LOOP_MAX_BINDING_GUARDS 8
+
+typedef enum {
+    CROSSJIT_BG_GLOBAL_OBJ = 1,
+    CROSSJIT_BG_MODULE_ATTR = 2,
+} CrossJitBindingGuardKind;
+
+typedef struct {
+    uint8_t kind;
+    PyObject *global_name;     /* owned PyUnicode */
+    PyObject *attr_name;       /* owned PyUnicode or NULL */
+    PyObject *expected_global; /* owned object (global value or module) */
+    PyObject *expected_attr;   /* owned object (module attr) or NULL */
+} CrossJitLoopBindingGuard;
+
 /* Owns one provider plan after a trace is published as an executor. */
 typedef struct {
     const PyJitProviderSpec *provider; /* borrowed static provider descriptor */
@@ -79,7 +95,12 @@ typedef struct {
     /* Host counted-loop lifting plan (unified into exec_plan in ABI v8). */
     uint8_t is_counted_loop;
     uint8_t loop_plan_prepared;
+    PyTypeObject *loop_prepared_type; /* owned exact type for exec_plan */
+    uint8_t loop_rejected_type_count;
+    PyTypeObject *loop_rejected_types[4]; /* owned rejected types for bounded per-type backoff */
     PyJitLoopDesc loop_desc;
+    uint8_t loop_binding_guard_count;
+    CrossJitLoopBindingGuard loop_binding_guards[CROSSJIT_LOOP_MAX_BINDING_GUARDS];
 } CrossJitExecutorPlan;
 
 struct _PyExecutorObject;
@@ -90,6 +111,7 @@ void _PyCrossJit_AnalysisClear(CrossJitAnalysisState *state);
 void _PyCrossJit_AnalysisFree(CrossJitAnalysisState *state);
 
 int _PyCrossJit_IsEnabled(void);
+int _PyCrossJit_HasProviderForType(PyInterpreterState *interp, PyTypeObject *tp);
 /* True when providers should run abstract evaluation without region lowering. */
 int _PyCrossJit_IsSemanticsOnly(void);
 const PyJitProviderSpec *_PyCrossJit_LookupUnaryProvider(

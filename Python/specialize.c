@@ -4,6 +4,7 @@
 
 #include "pycore_bytesobject.h"   // _PyBytes_Concat
 #include "pycore_code.h"
+#include "pycore_crossjit.h"
 #include "pycore_critical_section.h"
 #include "pycore_descrobject.h"   // _PyMethodWrapper_Type
 #include "pycore_dict.h"          // DICT_KEYS_UNICODE
@@ -2981,6 +2982,51 @@ _Py_Specialize_GetIter(_PyStackRef iterable, _Py_CODEUNIT *instr)
     unspecialize(instr);
 }
 
+static bool
+code_has_backward_jump(PyCodeObject *co)
+{
+    Py_ssize_t len = Py_SIZE(co);
+    _Py_CODEUNIT *code = _PyCode_CODE(co);
+    for (Py_ssize_t i = 0; i < len; ) {
+        uint8_t op = code[i].op.code;
+        if (op == JUMP_BACKWARD ||
+            op == JUMP_BACKWARD_JIT ||
+            op == JUMP_BACKWARD_NO_JIT ||
+            op == JUMP_BACKWARD_NO_INTERRUPT ||
+            op == INSTRUMENTED_JUMP_BACKWARD) {
+            return true;
+        }
+        i += 1 + _PyOpcode_Caches[op];
+    }
+    return false;
+}
+
+static bool
+frame_has_crossjit_arg(PyThreadState *tstate, PyCodeObject *co, _PyInterpreterFrame *frame)
+{
+    if (!_PyCrossJit_IsEnabled() || co == NULL || frame == NULL) {
+        return false;
+    }
+    /* Skip tiny dunder helpers (e.g. __add__, __repr__) so caller loops can inline them. */
+    if (co->co_name != NULL && PyUnicode_CheckExact(co->co_name) &&
+        PyUnicode_GET_LENGTH(co->co_name) >= 4 &&
+        PyUnicode_READ_CHAR(co->co_name, 0) == '_' &&
+        PyUnicode_READ_CHAR(co->co_name, 1) == '_') {
+        return false;
+    }
+    int nargs = co->co_argcount + co->co_kwonlyargcount;
+    for (int i = 0; i < nargs; i++) {
+        _PyStackRef arg = frame->localsplus[i];
+        if (!PyStackRef_IsNull(arg)) {
+            PyTypeObject *tp = PyStackRef_TYPE(arg);
+            if (_PyCrossJit_HasProviderForType(tstate->interp, tp)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void
 _Py_Specialize_Resume(_Py_CODEUNIT *instr, PyThreadState *tstate, _PyInterpreterFrame *frame)
 {
@@ -2991,7 +3037,16 @@ _Py_Specialize_Resume(_Py_CODEUNIT *instr, PyThreadState *tstate, _PyInterpreter
                 PyCode_Check(co) &&
                 (co->co_flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) == 0) {
                 specialize(instr, RESUME_CHECK_JIT);
-                set_counter((_Py_BackoffCounter *)instr + 1, initial_resume_backoff_counter(&tstate->interp->opt_config));
+                _Py_BackoffCounter counter = initial_resume_backoff_counter(&tstate->interp->opt_config);
+                if (frame_has_crossjit_arg(tstate, co, frame) && !code_has_backward_jump(co)) {
+                    uint16_t val = tstate->interp->opt_config.resume_initial_value;
+                    if (val > 4) {
+                        val = 4;
+                    }
+                    counter = make_backoff_counter(
+                        val, tstate->interp->opt_config.resume_initial_backoff);
+                }
+                set_counter((_Py_BackoffCounter *)instr + 1, counter);
                 return;
             }
         }

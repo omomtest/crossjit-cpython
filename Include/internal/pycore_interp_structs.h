@@ -990,6 +990,10 @@ struct _is {
         uint64_t store_fused_exec_hits;
         uint64_t loop_lifted_regions;
         uint64_t loop_lifted_exec_hits;
+        uint64_t loop_lifted_partial_misses;
+        uint64_t loop_lifted_zero_misses;
+        uint64_t loop_lifted_errors;
+        uint64_t loop_binding_guard_misses;
         uint64_t guard_invalidation_rejects;
         uint64_t plans_deactivated;
     } crossjit_stats;
